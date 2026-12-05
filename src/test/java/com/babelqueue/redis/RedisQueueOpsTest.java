@@ -3,6 +3,7 @@ package com.babelqueue.redis;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -138,7 +139,10 @@ class RedisQueueOpsTest {
 
         Reservation r = zset(rec).reserve();
 
-        assertEquals(new Reservation(BODY, "reserved-copy", false), r);
+        assertEquals(BODY, r.body());
+        assertEquals("reserved-copy", r.handle());
+        assertFalse(r.poison());
+        assertNotNull(r.decoded(), "the reserve keeps the envelope it decoded to classify the body");
         List<RecordingRedis.Call> migrate = rec.scriptCalls(RedisLua.ZSET_MIGRATE);
         assertEquals(2, migrate.size());
         assertArrayEquals(new String[] {"queues:orders:delayed", "queues:orders", "queues:orders:notify"},

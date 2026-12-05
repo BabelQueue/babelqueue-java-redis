@@ -25,7 +25,7 @@ jobs:
       BQ_REDIS_URL: redis://localhost:6379
       # Fail (not skip) the live Redis conformance cases when Redis is unreachable.
       BQ_REQUIRE_REDIS: "1"
-      BQ_CONFORMANCE_VERSION: 1.6.0
+      BQ_CONFORMANCE_VERSION: 1.12.0
     strategy:
       fail-fast: false
       matrix:
@@ -65,7 +65,7 @@ jobs:
     name: Conformance suite in sync
     runs-on: ubuntu-latest
     env:
-      BQ_CONFORMANCE_VERSION: 1.6.0
+      BQ_CONFORMANCE_VERSION: 1.12.0
       # Integrity pin for fetch.sh (sha256 of conformance/fetch.sh at the pinned tag).
       BQ_FETCH_SH_SHA256: 8bb6ba567b288fb0ac71a70fd17041b2503df119e01998d76fdad372570bf849
     steps:

@@ -34,7 +34,7 @@ import org.junit.jupiter.api.TestFactory;
 
 /**
  * The Redis transport against the vendored conformance suite's {@code redis_layout} and {@code redis_delay}
- * sections (conformance 1.6.0; ADR-0033; broker-bindings §1.1, §1.6, §1.7).
+ * sections (conformance 1.12.0; ADR-0033; broker-bindings §1.1, §1.6, §1.7).
  *
  * <p>The pure cases (key names, the delayed-score formula) always run. The behavioural blocks need a live
  * Redis ({@code BQ_REDIS_URL}, default {@code redis://localhost:6379}; the CI service container is

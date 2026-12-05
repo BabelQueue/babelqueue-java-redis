@@ -9,6 +9,22 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-05
+
+### Fixed
+
+- The zset reserve now classifies a body without a supported `meta.schema_version` as poison at reservation
+  (error-handling.md section 7, message-envelope.md section 8 rule 2): no `meta`, a `meta` without
+  `schema_version`, a `null` one, or a value other than `1`. Such a body is dead-lettered raw (`reason: poison`) in
+  every configuration and never reaches a handler; `:reserved` still holds the member with `attempts + 1` and the
+  reported delivery count is `1`. Wire format unchanged (`schema_version: 1`).
+
+### Changed
+
+- Vendored conformance suite bumped 1.6.0 to 1.12.0 (CI pin included); `redis_layout.reserve` gains the
+  `schema-version-2-is-poison`, `schema-version-missing-is-poison`, `schema-version-null-is-poison` and
+  `meta-missing-is-poison` cases. `fetch.sh --check` stays red until the 1.12.0 release asset is published.
+
 ## [1.3.0] - 2026-11-03
 
 ### Added

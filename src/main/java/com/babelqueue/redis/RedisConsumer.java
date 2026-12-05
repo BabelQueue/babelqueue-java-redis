@@ -220,10 +220,14 @@ public final class RedisConsumer {
             : RedisFrame.unframe(reservation.body());
         String body = unframed.body();
         Map<String, String> headers = unframed.headers();
-        Envelope envelope = EnvelopeCodec.decode(body);
+        // The zset reserve already decoded the stored value to classify it; reuse that instead of parsing twice.
+        Envelope envelope = zset && reservation.decoded() != null ? reservation.decoded() : EnvelopeCodec.decode(body);
 
         if (reservation.poison() || reservation.hasInvalidUtf8()) {
-            report(new BabelQueueException("Dead-lettered a Redis job the reserve script could not decode."),
+            boolean undecodable = reservation.hasInvalidUtf8() || reservation.decoded() == null;
+            report(new BabelQueueException(undecodable
+                    ? "Dead-lettered a Redis job the reserve script could not decode."
+                    : "Rejected a BabelQueue envelope from Redis without a supported meta.schema_version."),
                 envelope, body);
             deadLetter(reservation, poisonRecord(reservation, body), "poison", queue);
             return;

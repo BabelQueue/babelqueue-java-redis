@@ -146,12 +146,33 @@ class RedisQueueOps {
         byte[] reserved = toBytes(reply.get(1));
         String jobText = Reservation.exactText(job);
         String reservedText = Reservation.exactText(reserved);
+        // The reserve script flags a head it could not decode as {job, job}. A body that decodes but carries no
+        // supported meta.schema_version (no meta, a meta without it, null, or a value other than 1) is poison too
+        // (error-handling.md section 7, message-envelope.md section 8 rule 2): it is dead-lettered raw, never
+        // handed to a handler. :reserved still holds the re-encoded member, so the handle stays the script's.
+        boolean scriptPoison = Arrays.equals(job, reserved);
+        Envelope decoded = jobText != null && !scriptPoison ? EnvelopeCodec.decode(jobText) : null;
+        boolean poison = scriptPoison || (decoded != null && !schemaVersionSupported(decoded));
         return new Reservation(
             jobText != null ? jobText : new String(job, StandardCharsets.UTF_8),
             reservedText != null ? reservedText : new String(reserved, StandardCharsets.UTF_8),
-            Arrays.equals(job, reserved),
+            poison,
             jobText != null ? null : job,
-            reservedText != null ? null : reserved);
+            reservedText != null ? null : reserved,
+            decoded);
+    }
+
+    /**
+     * Whether {@code raw} carries a {@code meta.schema_version} this SDK supports. A missing {@code meta}, a
+     * missing or {@code null} {@code schema_version}, a non-JSON body and any value other than {@code 1} are not
+     * supported (the codec reads an absent or non-integer version as {@code 0}).
+     */
+    static boolean schemaVersionSupported(String raw) {
+        return schemaVersionSupported(EnvelopeCodec.decode(raw, w -> {}));
+    }
+
+    private static boolean schemaVersionSupported(Envelope envelope) {
+        return envelope.meta() != null && envelope.meta().schemaVersion() == EnvelopeCodec.SCHEMA_VERSION;
     }
 
     private static byte[] toBytes(Object reply) {

@@ -10,16 +10,26 @@ import java.nio.charset.StandardCharsets;
  *                    or a transport frame)
  * @param handle      zset: the member written to {@code :reserved} (cjson re-encoded, or the raw job for a
  *                    poison pop); legacy: the 32-hex reservation token
- * @param poison      zset only - the Lua script could not decode the head (or its {@code attempts} is not a
- *                    number), so it wrote the raw job to {@code :reserved} without incrementing
+ * @param poison      zset only - the body is poison: the Lua script could not decode the head (or its
+ *                    {@code attempts} is not a number) and wrote the raw job to {@code :reserved} without
+ *                    incrementing, or the body decoded but carries no supported {@code meta.schema_version}
+ *                    (no {@code meta}, a {@code meta} without it, {@code null}, or a value other than 1), in which
+ *                    case {@code handle} is the script's re-encoded member ({@code attempts + 1}), not the raw job
  * @param bodyBytes   the exact stored bytes of {@code body}, set only when they are not valid UTF-8 ({@code body}
  *                    is then a lossy text view); {@code null} otherwise, where {@code body} is the exact value
  * @param handleBytes zset only - the exact bytes of {@code handle}, set only when they are not valid UTF-8
+ * @param decoded     zset only - the envelope the reserve already decoded to classify the body, so the consumer
+ *                    does not parse it a second time; {@code null} when not decoded (then decode {@code body})
  */
-record Reservation(String body, String handle, boolean poison, byte[] bodyBytes, byte[] handleBytes) {
+record Reservation(String body, String handle, boolean poison, byte[] bodyBytes, byte[] handleBytes,
+                   com.babelqueue.Envelope decoded) {
 
     Reservation(String body, String handle, boolean poison) {
-        this(body, handle, poison, null, null);
+        this(body, handle, poison, null, null, null);
+    }
+
+    Reservation(String body, String handle, boolean poison, byte[] bodyBytes, byte[] handleBytes) {
+        this(body, handle, poison, bodyBytes, handleBytes, null);
     }
 
     /** The legacy deadline-zset member of this reservation: {@code <token>:<raw>}. */
