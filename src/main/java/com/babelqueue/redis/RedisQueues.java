@@ -9,7 +9,11 @@ final class RedisQueues {
     /** Suffix of the deadline sorted set beside the processing list (legacy layout). */
     static final String DEADLINES_SUFFIX = ":processing:deadlines";
 
-    /** Suffix of the dead-letter list (both layouts; never prefixed). */
+    /**
+     * Suffix of the default dead-letter queue name. The DLQ is an ordinary queue {@code <queue>.dlq} written with
+     * the layout of its queue (ADR-0043): the bare list in the legacy layout, {@code <prefix><queue>.dlq} plus a
+     * {@code :notify} token in the zset layout.
+     */
     static final String DLQ_SUFFIX = ".dlq";
 
     /** Laravel's default key prefix ({@code queues:}) for the zset layout. */
@@ -27,7 +31,7 @@ final class RedisQueues {
         return queue + DEADLINES_SUFFIX;
     }
 
-    /** The dead-letter list for {@code queue}. */
+    /** The default dead-letter queue name for {@code queue} (the legacy DLQ list key; the zset DLQ is prefixed). */
     static String dlq(String queue) {
         return queue + DLQ_SUFFIX;
     }

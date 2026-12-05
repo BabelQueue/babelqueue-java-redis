@@ -70,7 +70,10 @@ it (the zset layout releases it with a backoff when one is configured, see below
 A message whose URN has **no handler** is not retried: with no `onUnknownUrn` hook it is reported to `onError`
 and **dead-lettered** to `<queue>.dlq` with `dead_letter.reason = "unknown_urn"` (the reservation is removed
 atomically by the same script that writes the DLQ record, in both layouts), so it cannot loop after
-`retry_after`. If you register an `onUnknownUrn` hook, it takes over: the hook runs and the message is acked
+`retry_after`. The DLQ is an ordinary queue named `<queue>.dlq`, written with its queue's layout (ADR-0043):
+the bare list `<queue>.dlq` in the legacy layout (no notify), and `queues:<queue>.dlq` plus one
+`queues:<queue>.dlq:notify` token in the zset layout (the prefix follows `keyPrefix`) — the same keys Go, Python,
+.NET, Rust and Laravel write, so a Laravel worker on `<queue>.dlq` consumes it. If you register an `onUnknownUrn` hook, it takes over: the hook runs and the message is acked
 (no DLQ record).
 The envelope is unchanged (`schema_version` stays `1`); Redis is purely additive.
 
