@@ -39,7 +39,8 @@ import java.util.function.LongSupplier;
  *       the handler still sees the job exactly as stored, with {@code attempts} reported as the stored
  *       value + 1. Due {@code :delayed} and expired {@code :reserved} members are migrated back to the
  *       ready list before every reserve (an unacknowledged message is redelivered with one more attempt).
- *       A body the script cannot decode is dead-lettered to {@code <queue>.dlq}.</li>
+ *       A body the script cannot decode is dead-lettered to {@code <queue>.dlq} (zset: the prefixed
+ *       {@code queues:<queue>.dlq} list plus a {@code :notify} token, ADR-0043).</li>
  * </ul>
  *
  * <p>The poll loop never stops on a bad message &mdash; observe via {@code onError}/{@code onUnknownUrn}.

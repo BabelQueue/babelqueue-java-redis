@@ -121,6 +121,17 @@ class RedisVersionlessPoisonLiveTest {
             assertEquals(1, consumer.poll(), where);
 
             assertNotNull(reported[0], "the poison must be reported: " + where);
+            // ADR-0043: the DLQ is an ordinary queue written with its queue's layout.
+            if (layout == RedisLayout.ZSET) {
+                assertEquals("queues:" + queue + ".dlq", ops.dlqKey(), where);
+                assertEquals(1L, redis.llen("queues:" + queue + ".dlq"), "poison must land on the prefixed DLQ: " + where);
+                assertEquals(1L, redis.llen("queues:" + queue + ".dlq:notify"), "the DLQ push wakes its consumers: " + where);
+                assertEquals(0L, redis.llen(queue + ".dlq"), "the bare DLQ key is not written in the zset layout: " + where);
+            } else {
+                assertEquals(queue + ".dlq", ops.dlqKey(), where);
+                assertEquals(1L, redis.llen(queue + ".dlq"), where);
+                assertEquals(0L, redis.llen("queues:" + queue + ".dlq"), where);
+            }
             List<String> dlq = redis.lrange(ops.dlqKey(), 0, -1);
             assertEquals(1, dlq.size(), "exactly one DLQ record: " + where);
             Envelope dead = EnvelopeCodec.decode(RedisFrame.unframe(dlq.get(0)).body());
@@ -137,7 +148,8 @@ class RedisVersionlessPoisonLiveTest {
     }
 
     private static void cleanup(RedisQueueOps ops) {
-        redis.del(ops.readyKey(), ops.inFlightKey(), ops.delayedKey(), ops.notifyKey(), ops.deadlinesKey(), ops.dlqKey());
+        redis.del(ops.readyKey(), ops.inFlightKey(), ops.delayedKey(), ops.notifyKey(), ops.deadlinesKey(), ops.dlqKey(),
+            ops.dlqNotifyKey());
     }
 
     private static synchronized void requireRedis() {

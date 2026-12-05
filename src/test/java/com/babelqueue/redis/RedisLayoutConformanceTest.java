@@ -95,6 +95,7 @@ class RedisLayoutConformanceTest {
         "delayed_score", "migrate", "reserve", "pcall_poison", "release",
         "processing_sweep", "processing_token", "late_ack", "identical_copies", "retry_after_null",
         "lrem_count", "malformed_member", "orphan", "legacy_release_gate", "legacy_dlq_gate",
+        "dlq_key", "legacy_dlq_key",
     };
 
     @TestFactory
@@ -158,7 +159,7 @@ class RedisLayoutConformanceTest {
                     }
                     case "release" -> ops.releaseAt(reservation(step, reservations), step.getDouble("delay"), now);
                     case "ack" -> ops.ack(reservation(step, reservations));
-                    case "dead_letter" -> ops.deadLetter(reservation(step, reservations));
+                    case "dead_letter" -> deadLetter(ops, step, reservation(step, reservations));
                     default -> fail(where + ": unknown op " + step.getString("op"));
                 }
                 if (step.has("expect")) {
@@ -167,6 +168,23 @@ class RedisLayoutConformanceTest {
             }
         } finally {
             cleanup(ops);
+        }
+    }
+
+    /**
+     * The SDK's real dead-letter path for the step's {@code reason}, with the default DLQ naming (ADR-0043):
+     * {@code failed} (the default) is the raw dead-letter of an exhausted message ({@code RedisQueueOps.deadLetter});
+     * {@code poison} is the consumer's ADR-0035 poison record written through the same op.
+     */
+    private static void deadLetter(RedisQueueOps ops, JSONObject step, Reservation reservation) {
+        String reason = step.has("reason") ? step.getString("reason") : "failed";
+        switch (reason) {
+            case "failed" -> ops.deadLetter(reservation);
+            case "poison" -> {
+                RedisConsumer consumer = RedisConsumer.builder(redis, ops.queue()).ops(ops).build();
+                ops.deadLetter(reservation, consumer.poisonRecord(reservation, reservation.body()));
+            }
+            default -> fail("unknown dead_letter reason " + reason);
         }
     }
 
@@ -288,6 +306,18 @@ class RedisLayoutConformanceTest {
         }
         if (expect.has("dlq_count")) {
             assertEquals(expect.getLong("dlq_count"), redis.llen(ops.dlqKey()), where + ": dlq_count");
+        }
+        if (expect.has("dlq_notify_count")) {
+            // zset: <key_prefix><queue>.dlq:notify; legacy: <queue>.dlq:notify (never written, ADR-0043).
+            String notify = ops.layout() == RedisLayout.ZSET ? ops.dlqNotifyKey() : RedisQueues.dlq(ops.queue()) + ":notify";
+            assertEquals(expect.getLong("dlq_notify_count"), redis.llen(notify), where + ": dlq_notify_count");
+        }
+        if (expect.has("other_layout_dlq_count")) {
+            // The key the other layout would use: the bare <queue>.dlq for zset, queues:<queue>.dlq for legacy.
+            String other = ops.layout() == RedisLayout.ZSET
+                ? RedisQueues.dlq(ops.queue())
+                : RedisQueues.DEFAULT_KEY_PREFIX + RedisQueues.dlq(ops.queue());
+            assertEquals(expect.getLong("other_layout_dlq_count"), redis.llen(other), where + ": other_layout_dlq_count");
         }
         if (expect.has("processing")) {
             assertEquals(strings(expect.getJSONArray("processing")), redis.lrange(ops.inFlightKey(), 0, -1),
@@ -531,7 +561,9 @@ class RedisLayoutConformanceTest {
         if (redis == null) {
             return;
         }
-        redis.del(ops.readyKey(), ops.inFlightKey(), ops.delayedKey(), ops.notifyKey(), ops.deadlinesKey(), ops.dlqKey());
+        redis.del(ops.readyKey(), ops.inFlightKey(), ops.delayedKey(), ops.notifyKey(), ops.deadlinesKey(), ops.dlqKey(),
+            ops.dlqNotifyKey(), RedisQueues.dlq(ops.queue()), RedisQueues.dlq(ops.queue()) + ":notify",
+            RedisQueues.DEFAULT_KEY_PREFIX + RedisQueues.dlq(ops.queue()));
     }
 
     @AfterAll

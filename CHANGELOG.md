@@ -9,7 +9,7 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
-## [1.3.1] - 2026-12-05
+## [1.4.0] - 2026-12-05
 
 ### Fixed
 
@@ -21,9 +21,22 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ### Changed
 
+- **Zset layout: the default DLQ moves to `queues:<queue>.dlq` (+ `queues:<queue>.dlq:notify`)** (ADR-0043,
+  conformance 1.12.0 `redis_layout.dlq_key`). The DLQ is an ordinary queue `<queue>.dlq` written with its queue's
+  layout, so in the zset layout `RedisQueueOps.deadLetter` (poison, unknown URN) now pushes the record on the
+  prefixed ready list `<keyPrefix><queue>.dlq` and one token on `<keyPrefix><queue>.dlq:notify`, in the same
+  atomic, reservation-gated script. Before this change the zset layout wrote the bare `<queue>.dlq` with no
+  notify, so Laravel, Go, Python, .NET and Rust workers on `<queue>.dlq` never saw it. The legacy layout is
+  unchanged (bare `<queue>.dlq`, no notify; `legacy_dlq_key`). Wire format unchanged (`schema_version: 1`). This is a MINOR, not a PATCH, because the key a
+  consumer must read changes (ADR-0043).
+  **Migration:** records already dead-lettered by the zset layout sit on the bare `<queue>.dlq`; move them once,
+  e.g. repeat `LMOVE <queue>.dlq queues:<queue>.dlq LEFT RIGHT` (Redis >= 6.2; `RPOPLPUSH` earlier) until it
+  returns nil, and push one `queues:<queue>.dlq:notify` token per moved record if a
+  consumer should wake on them. Tooling that read the zset DLQ from `<queue>.dlq` must read the prefixed key.
 - Vendored conformance suite bumped 1.6.0 to 1.12.0 (CI pin included); `redis_layout.reserve` gains the
   `schema-version-2-is-poison`, `schema-version-missing-is-poison`, `schema-version-null-is-poison` and
-  `meta-missing-is-poison` cases. `fetch.sh --check` stays red until the 1.12.0 release asset is published.
+  `meta-missing-is-poison` cases, plus the new `redis_layout.dlq_key` (3 zset cases) and `legacy_dlq_key` (2 legacy
+  cases) blocks, all run against live Redis by `RedisLayoutConformanceTest`. `fetch.sh --check` stays red until the 1.12.0 release asset is published.
 
 ## [1.3.0] - 2026-11-03
 

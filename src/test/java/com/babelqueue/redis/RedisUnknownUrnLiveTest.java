@@ -137,7 +137,8 @@ class RedisUnknownUrnLiveTest {
         if (redis == null) {
             return;
         }
-        redis.del(ops.readyKey(), ops.inFlightKey(), ops.delayedKey(), ops.notifyKey(), ops.deadlinesKey(), ops.dlqKey());
+        redis.del(ops.readyKey(), ops.inFlightKey(), ops.delayedKey(), ops.notifyKey(), ops.deadlinesKey(), ops.dlqKey(),
+            ops.dlqNotifyKey());
     }
 
     @AfterAll

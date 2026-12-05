@@ -32,6 +32,7 @@ class RedisQueueOps {
     private final String queue;
     private final RedisLayout layout;
     private final RedisQueues.LaravelKeys keys;
+    private final RedisQueues.LaravelKeys dlqKeys;
     private final Long retryAfter;
     private final long migrationBatchSize;
     private final DoubleSupplier clock;
@@ -65,7 +66,9 @@ class RedisQueueOps {
         this.retryAfter = retryAfterSeconds;
         this.migrationBatchSize = migrationBatchSize;
         this.clock = Objects.requireNonNull(clock, "clock");
-        this.keys = RedisQueues.laravelKeys(keyPrefix == null ? RedisQueues.DEFAULT_KEY_PREFIX : keyPrefix, queue);
+        String prefix = keyPrefix == null ? RedisQueues.DEFAULT_KEY_PREFIX : keyPrefix;
+        this.keys = RedisQueues.laravelKeys(prefix, queue);
+        this.dlqKeys = RedisQueues.laravelKeys(prefix, RedisQueues.dlq(queue));
         this.lua = new LuaExecutor(redis);
     }
 
@@ -99,8 +102,20 @@ class RedisQueueOps {
         return RedisQueues.deadlines(queue);
     }
 
+    /**
+     * The dead-letter list: {@code <prefix><queue>.dlq} (zset; default {@code queues:<queue>.dlq}) or the bare
+     * {@code <queue>.dlq} (legacy), ADR-0043.
+     */
     String dlqKey() {
-        return RedisQueues.dlq(queue);
+        return layout == RedisLayout.ZSET ? dlqKeys.ready() : RedisQueues.dlq(queue);
+    }
+
+    /**
+     * The zset DLQ's wake-up list {@code <prefix><queue>.dlq:notify}. Zset-only: the legacy layout has no notify list
+     * and never writes this key (the name returned for a legacy ops is meaningless and only usable for cleanup).
+     */
+    String dlqNotifyKey() {
+        return dlqKeys.notifyKey();
     }
 
     double now() {
@@ -338,7 +353,10 @@ class RedisQueueOps {
         gate(done, "release");
     }
 
-    /** Move the reserved message to {@code <queue>.dlq} (raw body, byte-for-byte) and remove the reservation. */
+    /**
+     * Move the reserved message to the DLQ {@link #dlqKey()} (raw body, byte-for-byte; zset layout also pushes a
+     * {@code :notify} token) and remove the reservation.
+     */
     boolean deadLetter(Reservation reservation) {
         if (reservation.hasInvalidUtf8()) {
             return deadLetterBytes(reservation, reservation.bodyBytes());
@@ -347,7 +365,7 @@ class RedisQueueOps {
     }
 
     /**
-     * Move the reserved message to {@code <queue>.dlq} writing {@code dlqBody} (e.g. an envelope annotated with
+     * Move the reserved message to the DLQ ({@link #dlqKey()}) writing {@code dlqBody} (e.g. an envelope annotated with
      * a {@code dead_letter} block) and remove the reservation, atomically and gated like an ack: when the
      * reservation is already gone nothing is written. The reservation itself is always identified by its
      * stored {@link Reservation#body()}.
@@ -361,7 +379,7 @@ class RedisQueueOps {
             Long done = lua.run(
                 RedisLua.ZSET_DEAD_LETTER,
                 ScriptOutputType.INTEGER,
-                new String[] {keys.reserved(), RedisQueues.dlq(queue)},
+                new String[] {keys.reserved(), dlqKeys.ready(), dlqKeys.notifyKey()},
                 reservation.handle(),
                 dlqBody);
             return done != null && done == 1;
@@ -369,7 +387,7 @@ class RedisQueueOps {
         Long done = lua.run(
             RedisLua.LEGACY_MOVE,
             ScriptOutputType.INTEGER,
-            new String[] {RedisQueues.processing(queue), RedisQueues.deadlines(queue), RedisQueues.dlq(queue)},
+            new String[] {RedisQueues.processing(queue), RedisQueues.deadlines(queue), dlqKey()},
             reservation.legacyMember(),
             reservation.body(),
             dlqBody);
@@ -381,7 +399,7 @@ class RedisQueueOps {
             Long done = lua.runBytes(
                 RedisLua.ZSET_DEAD_LETTER,
                 ScriptOutputType.INTEGER,
-                new String[] {keys.reserved(), RedisQueues.dlq(queue)},
+                new String[] {keys.reserved(), dlqKeys.ready(), dlqKeys.notifyKey()},
                 reservation.exactHandle(),
                 dlqBody);
             return done != null && done == 1;
@@ -389,7 +407,7 @@ class RedisQueueOps {
         Long done = lua.runBytes(
             RedisLua.LEGACY_MOVE,
             ScriptOutputType.INTEGER,
-            new String[] {RedisQueues.processing(queue), RedisQueues.deadlines(queue), RedisQueues.dlq(queue)},
+            new String[] {RedisQueues.processing(queue), RedisQueues.deadlines(queue), dlqKey()},
             reservation.exactLegacyMember(),
             reservation.exactBody(),
             dlqBody);

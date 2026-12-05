@@ -76,12 +76,14 @@ final class RedisLua {
         """;
 
     /**
-     * Zset layout dead-letter: {@code KEYS} = {@code [reserved, dlq]}, {@code ARGV} = {@code [member, body]}.
-     * Writes the DLQ entry only if this call removed the reservation.
+     * Zset layout dead-letter: {@code KEYS} = {@code [reserved, dlq, dlqNotify]}, {@code ARGV} = {@code [member,
+     * body]}. The DLQ is an ordinary zset-layout queue (ADR-0043): the entry goes on the prefixed ready list
+     * {@code <prefix><queue>.dlq} with one {@code :notify} token, written only if this call removed the reservation.
      */
     static final String ZSET_DEAD_LETTER = """
         if redis.call('zrem', KEYS[1], ARGV[1]) == 1 then
             redis.call('rpush', KEYS[2], ARGV[2])
+            redis.call('rpush', KEYS[3], 1)
             return 1
         end
         return 0

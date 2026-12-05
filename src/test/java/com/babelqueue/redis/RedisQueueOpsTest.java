@@ -68,16 +68,20 @@ class RedisQueueOpsTest {
         assertEquals("queues:orders:delayed", z.delayedKey());
         assertEquals("queues:orders:notify", z.notifyKey());
         assertEquals("orders:processing:deadlines", z.deadlinesKey());
-        assertEquals("orders.dlq", z.dlqKey());
+        assertEquals("queues:orders.dlq", z.dlqKey());
+        assertEquals("queues:orders.dlq:notify", z.dlqNotifyKey());
         assertEquals(1000.4, z.now());
 
         RedisQueueOps l = legacy(rec);
         assertEquals(RedisLayout.LEGACY, l.layout());
         assertEquals("orders", l.readyKey());
         assertEquals("orders:processing", l.inFlightKey());
+        assertEquals("orders.dlq", l.dlqKey());
 
         RedisQueueOps custom = new RedisQueueOps(rec.redis, "orders", RedisLayout.ZSET, "app:", 90L, -1, () -> 0);
         assertEquals("app:orders", custom.readyKey());
+        assertEquals("app:orders.dlq", custom.dlqKey());
+        assertEquals("app:orders.dlq:notify", custom.dlqNotifyKey());
         assertEquals("app:orders:reserved", custom.inFlightKey());
     }
 
@@ -455,7 +459,7 @@ class RedisQueueOpsTest {
         assertFalse(ops.deadLetter(r));
         assertFalse(ops.deadLetter(r));
         RecordingRedis.Call call = rec.scriptCalls(RedisLua.ZSET_DEAD_LETTER).get(0);
-        assertArrayEquals(new String[] {"queues:orders:reserved", "orders.dlq"}, call.keys());
+        assertArrayEquals(new String[] {"queues:orders:reserved", "queues:orders.dlq", "queues:orders.dlq:notify"}, call.keys());
         assertEquals(List.of("member", "raw"), call.values());
     }
 
@@ -480,7 +484,7 @@ class RedisQueueOpsTest {
         assertTrue(ops.deadLetter(r, "annotated"));
         assertFalse(ops.deadLetter(r, "annotated"));
         RecordingRedis.Call call = rec.scriptCalls(RedisLua.ZSET_DEAD_LETTER).get(0);
-        assertArrayEquals(new String[] {"queues:orders:reserved", "orders.dlq"}, call.keys());
+        assertArrayEquals(new String[] {"queues:orders:reserved", "queues:orders.dlq", "queues:orders.dlq:notify"}, call.keys());
         assertEquals(List.of("member", "annotated"), call.values());
     }
 
