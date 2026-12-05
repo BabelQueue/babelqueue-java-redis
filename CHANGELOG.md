@@ -9,6 +9,42 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-05
+
+Implements ADR-0044 (ACTION_PLAN X-29, conformance 1.13.0). The envelope stays at `schema_version: 1`; nothing changes
+on the wire. `babelqueue-core` stays at the published 1.15.0 (no new core API is needed).
+
+### Added
+
+- `RedisConsumer.Builder.maxTries(int)` (default 3, must be `>= 1`): the number of deliveries a failing handler gets.
+  The count is the stored `attempts` plus one for the current delivery, in both layouts. At the cap the message is
+  exhausted: it is moved to `<queue>.dlq` annotated `dead_letter.reason = "failed"` (`attempts` = the count,
+  `error`/`exception` from the handler failure; the legacy layout keeps the header frame so a `traceparent`
+  survives) and the `DeadLetterObserver` is told with reason `failed`.
+- `RedisConsumer.Builder.deadLetterEnabled(boolean)` (default `true`, so the default behaviour is unchanged): with
+  `false` an exhausted message and a URN with no handler are acked and dropped, nothing is written to `<queue>.dlq`,
+  and each drop writes exactly one `WARNING` through `System.Logger` (`com.babelqueue.redis.RedisConsumer`):
+  `Terminal drop: reason=<exhausted|dead_letter_disabled> meta_id=... trace_id=... queue=... attempts=...`. A poison
+  body is still dead-lettered in every configuration; an `onUnknownUrn` hook still acks silently.
+
+### Changed
+
+- **A handler that keeps failing no longer loops without end.** Before, this consumer had no max attempts: a
+  throwing handler left the reservation to be recovered after `retry_after` (legacy: with `attempts` unchanged, so
+  forever). It is now exhausted after `maxTries` deliveries (see above). **Legacy layout:** a retry below the cap
+  puts the message straight back on the ready list with `attempts + 1` (the gated section 1.7 move) instead of
+  leaving the reservation to expire, so the second delivery no longer waits for `retry_after`; the retry backoff
+  settings still do not apply to the legacy layout. Zset layout: unchanged below the cap (delay, backoff or the
+  `retry_after` recovery).
+- `RedisConsumer.handle(Reservation)` is package-private (it was private) so the conformance runner can drive a given
+  reservation through the real consumer path.
+- Vendored conformance suite bumped 1.12.0 to 1.13.0 (CI pin included): the new `redis_layout.dlq_disabled` (3 zset
+  cases) and `legacy_dlq_disabled` (3 legacy cases) blocks run against live Redis in `RedisLayoutConformanceTest`
+  (the `terminal` op). The two `on_unknown_urn: fail` rows are reported as `skip` citing ADR-0044: this consumer has no
+  unknown-URN strategy option, its fixed strategy is `dead_letter`. `.github/scripts/check-conformance-results.py`
+  accepts exactly those two skips (the manifest rows with `on_unknown_urn: fail`, and only with a reason that cites ADR-0044) and still rejects any other. `fetch.sh --check`
+  stays red until the 1.13.0 release asset is published.
+
 ## [1.4.0] - 2026-12-05
 
 ### Fixed

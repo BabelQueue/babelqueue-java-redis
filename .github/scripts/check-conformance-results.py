@@ -8,8 +8,11 @@ scope is `redis`; the `core` sections are run and reported by babelqueue-core. F
 results.json
   * does not conform to schema/results.schema.json,
   * reports a conformance_version other than the pinned one, or bindings other than ["redis"],
-  * has a `fail` case, or any `skip` (CI runs against a live Redis with BQ_REQUIRE_REDIS=1, so a
-    skipped case means the behavioural cases did not really run),
+  * has a `fail` case, or a `skip` other than a case that does not apply to this package: only the
+    `redis_layout` rows whose `terminal` step has `on_unknown_urn: fail` (blocks `dlq_disabled` /
+    `legacy_dlq_disabled`, derived from the manifest) may be skipped, and only with a reason that cites
+    ADR-0044 (this consumer has no strategy option). Any other skip fails (CI runs
+    against a live Redis with BQ_REQUIRE_REDIS=1, so it would mean the behavioural cases did not run),
   * omits a redis-scope section or a case id that the manifest defines for it, or lists a section
     that is not in scope.
 """
@@ -73,8 +76,25 @@ def main():
         if name not in manifest["sections"]:
             errors.append(f"section {name!r} is not defined by the manifest")
 
+    # A skip is allowed only for a case that does not apply here and says so (ADR-0044, conformance 1.13.0): exactly
+    # the redis_layout rows whose `terminal` step uses `on_unknown_urn: fail` (this consumer has no strategy option),
+    # and only with a reason that cites ADR-0044. The set is derived from the manifest, not from the reason text, so
+    # any other case (or a `dead_letter` / `handler_fails` row) that turns into a skip still fails the check.
+    allowed_skips = {
+        f"{block}/{case['name']}"
+        for block, body in manifest.get("redis_layout", {}).items()
+        if isinstance(body, dict) and isinstance(body.get("cases"), list)
+        for case in body["cases"]
+        if any(step.get("on_unknown_urn") == "fail" for step in case.get("steps", []))
+    }
+
+    def not_applicable(section, case_id, result):
+        return (section == "redis_layout" and case_id in allowed_skips
+                and "ADR-0044" in (result.get("reason") or ""))
+
     for status in ("fail", "skip"):
-        bad = [f"{s}/{i}" for s, cs in sections.items() for i, r in cs.items() if r.get("status") == status]
+        bad = [f"{s}/{i}" for s, cs in sections.items() for i, r in cs.items()
+               if r.get("status") == status and not (status == "skip" and not_applicable(s, i, r))]
         if bad:
             errors.append(f"{status} cases: " + ", ".join(bad))
 
