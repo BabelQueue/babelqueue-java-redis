@@ -209,8 +209,9 @@ class RedisConsumerTest {
             .poll();
 
         assertInstanceOf(IllegalStateException.class, captured[0]);
-        // A legacy reserve does not bump attempts: the retry is the gated release, which re-encodes attempts + 1.
-        verify(ops).release(r, 0.0);
+        // A legacy reserve does not bump attempts: the retry re-arms the reservation (attempts + 1) for the retry_after lease.
+        verify(ops).rearm(r, null);
+        verify(ops, never()).release(any(), anyDouble());
         verify(ops, never()).ack(any());
         verify(ops, never()).deadLetter(any(), anyString());
     }
@@ -378,15 +379,59 @@ class RedisConsumerTest {
     }
 
     @Test
-    void legacyThrowingHandlerIgnoresRetryBackoffAndReleasesImmediately() {
+    void legacyThrowingHandlerRetriesAfterTheRetryBackoffByCountedDeliveryNumber() {
+        // stored attempts 1 -> the second delivery -> n = 2 -> 2 * 10 = 20 s; never the immediate release
+        Reservation r = legacy(envelope(1));
+        when(ops.reserve()).thenReturn(r);
+        List<Integer> seen = new ArrayList<>();
+
+        builder().retryBackoff((int n) -> { seen.add(n); return 10.0 * n; }).handler(URN, boom()).build().poll();
+
+        assertEquals(List.of(2), seen);
+        verify(ops).rearm(r, 20.0);
+        verify(ops, never()).release(any(), anyDouble());
+        verify(ops, never()).ack(any());
+    }
+
+    @Test
+    void legacyZeroStepsAreSkippedInFavourOfTheNextPositiveOne() {
+        Reservation r = legacy(envelope(0));
+        // failureDelaySeconds(0) is skipped: the backoff is next
+        when(ops.reserve()).thenReturn(r);
+        builder().failureDelaySeconds(0).retryBackoff(30.0).handler(URN, boom()).build().poll();
+        verify(ops).rearm(r, 30.0);
+
+        // a policy that returns 0 is skipped: the retry_after lease is next (null)
+        Mockito.reset(ops);
+        when(ops.layout()).thenReturn(RedisLayout.LEGACY);
+        when(ops.inFlightKey()).thenReturn("orders:processing");
+        when(ops.reserve()).thenReturn(r);
+        builder().retryBackoff((int n) -> 0.0).handler(URN, boom()).build().poll();
+        verify(ops).rearm(r, null);
+
+        // so are a NaN/negative policy result (counted as 0) and failureDelaySeconds(0) on its own
+        Mockito.reset(ops);
+        when(ops.layout()).thenReturn(RedisLayout.LEGACY);
+        when(ops.inFlightKey()).thenReturn("orders:processing");
+        when(ops.reserve()).thenReturn(r);
+        builder().failureDelaySeconds(0).retryBackoff((int n) -> Double.NaN).handler(URN, boom()).build().poll();
+        verify(ops).rearm(r, null);
+        verify(ops, never()).release(any(), anyDouble());
+    }
+
+    @Test
+    void legacyScalarBackoffAndTheExplicitFailureDelayDelayTheRetry() {
         Reservation r = legacy(envelope(0));
         when(ops.reserve()).thenReturn(r);
-
         builder().retryBackoff(30.0).handler(URN, boom()).build().poll();
+        verify(ops).rearm(r, 30.0);
 
-        verify(ops).release(r, 0.0);
-        verify(ops, never()).release(any(), Mockito.eq(30.0));
-        verify(ops, never()).ack(any());
+        Mockito.reset(ops);
+        when(ops.layout()).thenReturn(RedisLayout.LEGACY);
+        when(ops.inFlightKey()).thenReturn("orders:processing");
+        when(ops.reserve()).thenReturn(r);
+        builder().failureDelaySeconds(5).retryBackoff(99.0).handler(URN, boom()).build().poll();
+        verify(ops).rearm(r, 5.0); // the explicit delay wins over the backoff
     }
 
     @Test
@@ -987,7 +1032,7 @@ class RedisConsumerTest {
         Reservation below = legacy(envelope(4));
         when(ops.reserve()).thenReturn(below);
         builder().maxTries(6).handler(URN, failing()).build().poll();
-        verify(ops).release(below, 0.0); // counted 5 < 6
+        verify(ops).rearm(below, null); // counted 5 < 6
         verify(ops, never()).deadLetter(any(), anyString());
     }
 
@@ -1034,7 +1079,7 @@ class RedisConsumerTest {
 
         builder().deadLetterEnabled(false).warnSink(logs::add).handler(URN, failing()).build().poll();
 
-        verify(ops).release(r, 0.0);
+        verify(ops).rearm(r, null);
         verify(ops, never()).ack(any());
         assertTrue(logs.isEmpty());
     }

@@ -65,8 +65,9 @@ job-structure and no added fields.
 
 Retry is **at-least-once and bounded** (ADR-0044): a successful handler `LREM`s the reservation; a throwing handler
 is retried until the delivery count reaches `maxTries` (default **3**; the count is the stored `attempts` plus one for
-the current delivery). In the default layout each retry puts the message straight back on the ready list with
-`attempts + 1`; the zset layout releases it with a backoff when one is configured, see below. At the cap the message is
+the current delivery). A retry waits: the zset layout releases the message to `:delayed` after the configured delay, and
+the default (legacy) layout re-arms the reservation with `attempts + 1` and a new deadline, so the recovery sweep returns it
+once the first positive of `failureDelaySeconds`, `retryBackoff*` and the `retry_after` lease has passed; see below. At the cap the message is
 **exhausted**: it is dead-lettered to `<queue>.dlq` with `dead_letter.reason = "failed"` and `attempts` set to the
 count. The poll loop never stops on a bad message — observe via `onError` / `onUnknownUrn`.
 
@@ -130,9 +131,9 @@ RedisConsumer consumer = RedisConsumer.builder(redis, "orders")
      `retryBackoff(IntToDoubleFunction)` (overrides the scalar knobs; shaped so the core
      `RetryBackoff::delaySeconds` plugs in once the pinned core carries it);
   3. otherwise nothing is released: the reservation is **left alone** and the message is redelivered
-     once `retry_after` expires (default 90 s), exactly like the legacy layout (ADR-0034 §9; .NET
-     `Leave` parity). A scalar `retryBackoff(0)` base counts as "not set"; use `failureDelaySeconds(0)`
-     to release immediately.
+     once `retry_after` expires (default 90 s), the same wait the legacy layout gives a failed message (ADR-0034 §9; .NET
+     `Leave` parity); the legacy layout also counts the attempt, see below. A scalar `retryBackoff(0)` base counts as "not set"; in the zset layout
+     `failureDelaySeconds(0)` releases immediately.
 
   The retries are bounded by `maxTries` (above), so a message whose handler always fails ends in
   `<queue>.dlq` (or a logged drop) instead of looping. With the default `retry_after` lease a failing
@@ -149,8 +150,13 @@ RedisConsumer consumer = RedisConsumer.builder(redis, "orders")
       .build();
   ```
 
-  The `LEGACY` layout does not use the backoff settings: a throwing handler below `maxTries` is put straight
-  back on the ready list with `attempts + 1`.
+  The `LEGACY` layout has no `:delayed` set, so a throwing handler below `maxTries` stays in `:processing`, re-encoded
+  with `attempts + 1`, and the sweep returns it to the ready list when its deadline passes. The wait is the **first step
+  that is greater than zero** of `failureDelaySeconds`, the retry backoff (`retryBackoff*`, by delivery number) and the
+  `retry_after` lease; a zero or unset step is skipped, so `failureDelaySeconds(0)` does **not** retry at once (it falls
+  through to the backoff, then the lease, and a backoff policy that returns 0 falls through to the lease). Only when
+  `retry_after` is disabled (`retryAfterDisabled()`) or 0 and every earlier step is 0 or unset is there nothing to wait
+  for: the attempt is counted and the message goes straight back to the ready list.
 - **Limit (design A3):** the zset layout stores the bare envelope, so it carries **no**
   `__bq_frame` / `traceparent` headers; trace propagation (below) works in the legacy layout only.
   `trace_id` inside the envelope is still preserved (GR-4).

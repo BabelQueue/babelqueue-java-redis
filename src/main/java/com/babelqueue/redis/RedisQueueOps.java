@@ -354,6 +354,80 @@ class RedisQueueOps {
     }
 
     /**
+     * Legacy layout: keep a failed delivery for a later retry with {@code attempts + 1}. The reservation stays in
+     * {@code :processing} but is re-encoded (the header frame is kept) and given a new deadline, so the sweep returns
+     * it to the ready list once the deadline passes. The deadline is {@code floor(now) + ceil(delaySeconds)} when
+     * {@code delaySeconds} is positive (a backoff or a constant failure delay), else the ordinary {@code retry_after}
+     * lease; a zero or {@code null} delay means "not set". With no lease either ({@code retryAfter} unset or 0) there is
+     * nothing to wait for, so the attempt is counted and the message goes straight back to the ready list (through
+     * {@link #releaseForRetry}, not the explicit {@link #releaseAt}); it is never stranded in {@code :processing}. A no-op, with a warning, when the
+     * reservation was already swept or settled.
+     */
+    void rearm(Reservation reservation, Double delaySeconds) {
+        rearmAt(reservation, delaySeconds, now());
+    }
+
+    void rearmAt(Reservation reservation, Double delaySeconds, double now) {
+        if (layout != RedisLayout.LEGACY) {
+            throw new IllegalStateException("rearm is the legacy layout's retry; the zset layout releases to :delayed");
+        }
+        if (delaySeconds != null && delaySeconds < 0) {
+            throw new IllegalArgumentException("delay must not be negative, got " + delaySeconds);
+        }
+        boolean delayed = delaySeconds != null && delaySeconds > 0;
+        if ((!delayed && (retryAfter == null || retryAfter == 0)) || reservation.hasInvalidUtf8()) {
+            // No lease to wait for (recovery disabled, no delay): the attempt is counted and the message is back on the
+            // ready list at once. This is the handler-failure path, deliberately NOT the transport's explicit
+            // release(0): that one is a separate operation (broker-bindings §1.7) and may change independently.
+            releaseForRetry(reservation);
+            return;
+        }
+        String deadline = delayed ? Long.toString(delayScore(now, delaySeconds)) : deadlineArg(now);
+        RedisFrame.Unframed unframed = RedisFrame.unframe(reservation.body());
+        String newRaw = RedisFrame.frame(releaseBody(unframed.body()), unframed.headers());
+        Long done = lua.run(
+            RedisLua.LEGACY_REARM,
+            ScriptOutputType.INTEGER,
+            new String[] {RedisQueues.processing(queue), RedisQueues.deadlines(queue)},
+            reservation.legacyMember(),
+            reservation.body(),
+            reservation.handle() + ":" + newRaw,
+            newRaw,
+            deadline);
+        gate(done, "retry");
+    }
+
+    /**
+     * Handler-failure retry with nothing to wait for (legacy): through the same §1.7 gate as an ack, move the stored
+     * value back to the ready list re-encoded with {@code attempts + 1} (the header frame is kept), so the failure is
+     * counted towards {@code maxTries}. A value that is not valid UTF-8 was never an envelope: its exact stored bytes
+     * are re-queued. Independent of {@link #releaseAt}, the explicit release of the transport API.
+     */
+    private void releaseForRetry(Reservation reservation) {
+        if (reservation.hasInvalidUtf8()) {
+            Long moved = lua.runBytes(
+                RedisLua.LEGACY_MOVE,
+                ScriptOutputType.INTEGER,
+                new String[] {RedisQueues.processing(queue), RedisQueues.deadlines(queue), queue},
+                reservation.exactLegacyMember(),
+                reservation.exactBody(),
+                reservation.exactBody());
+            gate(moved, "retry");
+            return;
+        }
+        RedisFrame.Unframed unframed = RedisFrame.unframe(reservation.body());
+        String counted = RedisFrame.frame(releaseBody(unframed.body()), unframed.headers());
+        Long done = lua.run(
+            RedisLua.LEGACY_MOVE,
+            ScriptOutputType.INTEGER,
+            new String[] {RedisQueues.processing(queue), RedisQueues.deadlines(queue), queue},
+            reservation.legacyMember(),
+            reservation.body(),
+            counted);
+        gate(done, "retry");
+    }
+
+    /**
      * Move the reserved message to the DLQ {@link #dlqKey()} (raw body, byte-for-byte; zset layout also pushes a
      * {@code :notify} token) and remove the reservation.
      */

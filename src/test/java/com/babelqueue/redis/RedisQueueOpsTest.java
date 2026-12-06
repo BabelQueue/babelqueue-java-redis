@@ -430,6 +430,116 @@ class RedisQueueOpsTest {
     }
 
     @Test
+    void legacyRearmReEncodesWithAnotherAttemptUnderAFreshDeadlineThroughTheGate() {
+        RecordingRedis rec = new RecordingRedis().script(RedisLua.LEGACY_REARM, 1L, 0L);
+        RedisQueueOps ops = legacy(rec);
+        String token = "0123456789abcdef0123456789abcdef";
+        Reservation r = new Reservation(BODY, token, false);
+
+        ops.rearmAt(r, null, 1000.4); // the retry_after lease: floor(now) + 90
+        ops.rearmAt(r, null, 1000.4); // gate false: logged, nothing thrown
+
+        RecordingRedis.Call call = rec.scriptCalls(RedisLua.LEGACY_REARM).get(0);
+        assertArrayEquals(new String[] {"orders:processing", "orders:processing:deadlines"}, call.keys());
+        assertEquals(r.legacyMember(), call.values().get(0));
+        assertEquals(BODY, call.values().get(1));
+        String newRaw = call.values().get(3);
+        assertEquals(1, EnvelopeCodec.decode(newRaw).attempts());
+        assertEquals(token + ":" + newRaw, call.values().get(2));
+        assertEquals("1090", call.values().get(4));
+    }
+
+    @Test
+    void legacyRearmUsesTheGivenDelayInsteadOfTheLease() {
+        RecordingRedis rec = new RecordingRedis().script(RedisLua.LEGACY_REARM, 1L);
+        Reservation r = new Reservation(BODY, "0123456789abcdef0123456789abcdef", false);
+
+        legacy(rec).rearmAt(r, 2.5, 1000.4);
+        legacy(rec).rearmAt(r, 0.0, 1000.4); // a zero delay is "not set": the lease
+
+        List<RecordingRedis.Call> calls = rec.scriptCalls(RedisLua.LEGACY_REARM);
+        assertEquals("1003", calls.get(0).values().get(4)); // floor(now) + ceil(2.5)
+        assertEquals("1090", calls.get(1).values().get(4)); // floor(now) + retry_after
+    }
+
+    /**
+     * Regression (broker-bindings §1.7): the handler-failure retry with no lease is not the explicit {@code release}.
+     * It keeps counting even though it reaches the same gate, and it never calls {@code releaseAt}.
+     */
+    @Test
+    void theNoLeaseRetryDoesNotGoThroughTheExplicitRelease() {
+        Reservation r = new Reservation(BODY, "0123456789abcdef0123456789abcdef", false);
+        RecordingRedis rec = new RecordingRedis().script(RedisLua.LEGACY_MOVE, 1L);
+        RedisQueueOps spy = org.mockito.Mockito.spy(ops(rec, RedisLayout.LEGACY, null, -1, 1000.4));
+
+        spy.rearmAt(r, null, 1000);
+
+        org.mockito.Mockito.verify(spy, org.mockito.Mockito.never())
+            .releaseAt(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyDouble(),
+                org.mockito.ArgumentMatchers.anyDouble());
+        org.mockito.Mockito.verify(spy, org.mockito.Mockito.never())
+            .release(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyDouble());
+        RecordingRedis.Call move = rec.scriptCalls(RedisLua.LEGACY_MOVE).get(0);
+        assertArrayEquals(new String[] {"orders:processing", "orders:processing:deadlines", "orders"}, move.keys());
+        assertEquals(r.legacyMember(), move.values().get(0));
+        assertEquals(1, EnvelopeCodec.decode(move.values().get(2)).attempts()); // counted
+    }
+
+    @Test
+    void legacyRearmWithNoLeaseAndNoPositiveDelayCountsAndReleasesAtOnce() {
+        Reservation r = new Reservation(BODY, "0123456789abcdef0123456789abcdef", false);
+        for (Long retryAfter : new Long[] {null, 0L}) {
+            for (Double delay : new Double[] {null, 0.0}) {
+                RecordingRedis rec = new RecordingRedis().script(RedisLua.LEGACY_MOVE, 1L);
+                ops(rec, RedisLayout.LEGACY, retryAfter, -1, 1000.4).rearmAt(r, delay, 1000);
+                assertTrue(rec.scriptCalls(RedisLua.LEGACY_REARM).isEmpty(), retryAfter + "/" + delay);
+                RecordingRedis.Call move = rec.scriptCalls(RedisLua.LEGACY_MOVE).get(0);
+                assertEquals(1, EnvelopeCodec.decode(move.values().get(2)).attempts(), retryAfter + "/" + delay);
+            }
+        }
+        // a positive delay still re-arms even without a lease
+        RecordingRedis rec = new RecordingRedis().script(RedisLua.LEGACY_REARM, 1L);
+        ops(rec, RedisLayout.LEGACY, null, -1, 1000.4).rearmAt(r, 4.0, 1000);
+        assertEquals("1004", rec.scriptCalls(RedisLua.LEGACY_REARM).get(0).values().get(4));
+    }
+
+    @Test
+    void legacyRearmKeepsTheHeaderFrameAndLeavesAnUnrecoverableReservationAlone() {
+        RecordingRedis rec = new RecordingRedis().script(RedisLua.LEGACY_REARM, 1L);
+        String frame = RedisFrame.frame(BODY, java.util.Map.of("traceparent", "00-aa-bb-01"));
+        Reservation framed = new Reservation(frame, "0123456789abcdef0123456789abcdef", false);
+
+        legacy(rec).rearmAt(framed, null, 1000);
+
+        RedisFrame.Unframed out = RedisFrame.unframe(rec.scriptCalls(RedisLua.LEGACY_REARM).get(0).values().get(3));
+        assertEquals("00-aa-bb-01", out.headers().get("traceparent"));
+        assertEquals(1, EnvelopeCodec.decode(out.body()).attempts());
+
+        // recovery disabled and no delay: counted (attempts + 1) and released to the ready list at once, header kept;
+        // an explicit delay still re-arms
+        RecordingRedis off = new RecordingRedis().script(RedisLua.LEGACY_MOVE, 1L).script(RedisLua.LEGACY_REARM, 1L);
+        RedisQueueOps noRecovery = ops(off, RedisLayout.LEGACY, null, -1, 1000.4);
+        noRecovery.rearmAt(framed, null, 1000);
+        assertTrue(off.scriptCalls(RedisLua.LEGACY_REARM).isEmpty());
+        RecordingRedis.Call move = off.scriptCalls(RedisLua.LEGACY_MOVE).get(0);
+        assertArrayEquals(new String[] {"orders:processing", "orders:processing:deadlines", "orders"}, move.keys());
+        RedisFrame.Unframed released = RedisFrame.unframe(move.values().get(2));
+        assertEquals("00-aa-bb-01", released.headers().get("traceparent"));
+        assertEquals(1, EnvelopeCodec.decode(released.body()).attempts());
+        noRecovery.rearmAt(framed, 5.0, 1000);
+        assertEquals(1, off.scriptCalls(RedisLua.LEGACY_REARM).size());
+    }
+
+    @Test
+    void rearmRejectsTheZsetLayoutAndANegativeDelay() {
+        RecordingRedis rec = new RecordingRedis();
+        Reservation r = new Reservation(BODY, "0123456789abcdef0123456789abcdef", false);
+        assertThrows(IllegalStateException.class, () -> zset(rec).rearmAt(r, null, 1000));
+        assertThrows(IllegalArgumentException.class, () -> legacy(rec).rearmAt(r, -1.0, 1000));
+        assertTrue(rec.calls.isEmpty());
+    }
+
+    @Test
     void releaseBodyOnlyChangesAttemptsAndKeepsUnknownKeys() {
         String raw = "{\"job\":\"urn:babel:orders:created\",\"trace_id\":\"t\",\"data\":{\"order_id\":1},"
             + "\"meta\":{\"id\":\"f1e2d3c4-b5a6-4789-90ab-cdef01234567\",\"queue\":\"orders\",\"lang\":\"php\","

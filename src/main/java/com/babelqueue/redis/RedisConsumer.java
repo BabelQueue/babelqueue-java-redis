@@ -60,9 +60,15 @@ import java.util.function.LongSupplier;
  *       configured the reservation is left alone and the message is redelivered once {@code retry_after}
  *       expires (the reserve script has already incremented {@code attempts}, so the count still grows). A
  *       resulting delay is capped at {@link #MAX_FAILURE_DELAY_SECONDS}.</li>
- *   <li><b>legacy layout</b> &mdash; the message goes straight back to the ready list with {@code attempts + 1}
- *       (the gated section 1.7 move; a legacy reserve does not increment it); no backoff or failure delay
- *       applies.</li>
+ *   <li><b>legacy layout</b> &mdash; there is no {@code :delayed} set, so the reservation is <em>re-armed</em> in place:
+ *       the stored body is re-encoded with {@code attempts + 1} (a legacy reserve does not increment it) under a new
+ *       deadline, and the ordinary sweep returns it to the ready list when that deadline passes. The wait is the first
+ *       step that is <em>greater than zero</em> of: the explicit {@code failureDelaySeconds}, the retry backoff for the
+ *       delivery number, and the {@code retry_after} lease (default 90 s, the wait a failed legacy message had before
+ *       {@code maxTries} existed); a zero or unset step is skipped, so {@code failureDelaySeconds(0)} does not release at
+ *       once. A transient failure therefore cannot burn all {@code maxTries} deliveries in milliseconds. Only when
+ *       {@code retry_after} is disabled ({@link Builder#retryAfterDisabled()}) or 0 and every earlier step is 0 or unset
+ *       is there nothing to wait for: the attempt is counted and the message is released to the ready list at once.</li>
  * </ul>
  * When the count reaches {@code maxTries} the message is <em>exhausted</em> (ADR-0044): with the DLQ on it is moved
  * to {@code <queue>.dlq} annotated {@code dead_letter.reason = "failed"}; with the DLQ off
@@ -126,7 +132,7 @@ public final class RedisConsumer {
     }
 
     /**
-     * Upper bound on a zset failure delay, in seconds (30 days). A larger or infinite delay (a "park it"
+     * Upper bound on a failure delay, in seconds (30 days). A larger or infinite delay (a "park it"
      * policy) is clamped here so the {@code :delayed} score can never overflow into an instant redelivery.
      */
     public static final double MAX_FAILURE_DELAY_SECONDS = 30d * 24 * 3600;
@@ -307,8 +313,9 @@ public final class RedisConsumer {
     }
 
     /**
-     * A handler threw. Below {@code maxTries} the message is retried (zset: released after the configured delay, or
-     * left to the {@code retry_after} recovery; legacy: put straight back with {@code attempts + 1}); at the cap it is
+     * A handler threw. Below {@code maxTries} the message is retried after the configured delay (zset: released to
+     * {@code :delayed}, or left to the {@code retry_after} recovery; legacy: re-armed in place with {@code attempts + 1}
+     * for that delay, else the {@code retry_after} lease, else released at once when recovery is disabled); at the cap it is
      * exhausted: dead-lettered, or acked and dropped with a warning when the DLQ is off (ADR-0044 decision 3).
      */
     private void failed(Reservation reservation, Envelope envelope, Map<String, String> headers, Exception error, boolean zset) {
@@ -323,15 +330,19 @@ public final class RedisConsumer {
             return;
         }
         if (zset) {
-            Double delay = failureDelay(envelope);
+            // The delay: the explicit failureDelaySeconds (0 releases at once), else the retry backoff for this
+            // delivery number, else none.
+            Double delay = failureDelay(counted);
             if (delay != null) {
                 ops.release(reservation, delay);
             }
             // else: no failureDelaySeconds / backoff configured -> leave the reservation, recovered after retry_after.
             return;
         }
-        // Legacy: a reserve does not bump attempts, so the retry is a release that re-encodes attempts + 1.
-        ops.release(reservation, 0);
+        // Legacy: a reserve does not bump attempts and there is no :delayed set, so the reservation is re-armed in
+        // place with attempts + 1 and a new deadline; the sweep returns it. The wait is the first step that is > 0 of
+        // failureDelaySeconds, the retry backoff and the retry_after lease; null here means "the lease".
+        ops.rearm(reservation, positiveFailureDelay(counted));
     }
 
     /**
@@ -459,20 +470,38 @@ public final class RedisConsumer {
     }
 
     /**
-     * Zset failure delay in seconds: the explicit {@code failureDelaySeconds} wins; else the backoff for
-     * {@code n} = the delivery number the handler saw ({@code envelope.attempts()} is already stored + 1);
-     * else {@code null} (nothing configured: the caller leaves the reservation to expire). A {@code NaN} or
-     * negative policy result counts as 0; {@code +Infinity} or anything above
-     * {@link #MAX_FAILURE_DELAY_SECONDS} is clamped to it.
+     * Zset failure delay in seconds: the explicit {@code failureDelaySeconds} wins (0 releases at once); else the
+     * backoff for {@code n} = the counted delivery number; else {@code null} (nothing configured: the caller leaves the
+     * reservation to the {@code retry_after} recovery). A {@code NaN} or negative policy result counts as 0; {@code +Infinity} or
+     * anything above {@link #MAX_FAILURE_DELAY_SECONDS} is clamped to it.
      */
-    private Double failureDelay(Envelope envelope) {
+    private Double failureDelay(int counted) {
         if (failureDelaySeconds != null) {
             return clampDelay(failureDelaySeconds);
         }
         if (retryDelay == null) {
             return null;
         }
-        return clampDelay(retryDelay.applyAsDouble(Math.max(envelope.attempts(), 1)));
+        return clampDelay(retryDelay.applyAsDouble(Math.max(counted, 1)));
+    }
+
+    /**
+     * Legacy failure delay: the first of the explicit {@code failureDelaySeconds} and the backoff for {@code counted}
+     * that is greater than zero. A zero (or unset) step is skipped, so {@code failureDelaySeconds(0)} falls through to
+     * the backoff and a policy that returns 0 falls through to the {@code retry_after} lease; {@code null} when no
+     * step is positive (the caller then uses the lease, or releases at once when recovery is disabled).
+     */
+    private Double positiveFailureDelay(int counted) {
+        if (failureDelaySeconds != null && clampDelay(failureDelaySeconds) > 0) {
+            return clampDelay(failureDelaySeconds);
+        }
+        if (retryDelay != null) {
+            double backoff = clampDelay(retryDelay.applyAsDouble(Math.max(counted, 1)));
+            if (backoff > 0) {
+                return backoff;
+            }
+        }
+        return null;
     }
 
     private static double clampDelay(double delay) {
@@ -610,10 +639,11 @@ public final class RedisConsumer {
         }
 
         /**
-         * Zset layout: when a handler throws, release the message to {@code :delayed} after a constant
-         * {@code seconds} (with {@code attempts + 1}). Unset by default; when set it takes precedence over
-         * every {@code retryBackoff*} setting. When neither is set the reservation is left to expire and the
-         * message is redelivered after {@code retry_after}. Must be finite and {@code >= 0}; values above
+         * When a handler throws, retry the message after a constant {@code seconds} with {@code attempts + 1} (zset:
+         * released to {@code :delayed}; legacy: the reservation is re-armed with that deadline). Unset by default;
+         * when set it takes precedence over every {@code retryBackoff*} setting. When neither is set the message is
+         * redelivered after {@code retry_after}. {@code 0} releases at once in the zset layout; in the legacy layout a
+         * zero step is skipped (the backoff, then the {@code retry_after} lease, applies instead). Must be finite and {@code >= 0}; values above
          * {@link RedisConsumer#MAX_FAILURE_DELAY_SECONDS} are clamped to it.
          */
         public Builder failureDelaySeconds(double seconds) {
@@ -625,10 +655,10 @@ public final class RedisConsumer {
         }
 
         /**
-         * Zset layout: a custom retry backoff policy, {@code delayForAttempt(n)} = seconds to wait before
-         * redelivery, with {@code n} the 1-based delivery number that just failed. It is shaped to take the
-         * core {@code RetryBackoff} (ADR-0034 section 9) as {@code policy::delaySeconds}; this module's core
-         * pin (1.11.0) predates that class, so the type itself is not referenced here. Overrides the
+         * A custom retry backoff policy, {@code delayForAttempt(n)} = seconds to wait before redelivery, with
+         * {@code n} the 1-based delivery number that just failed (both layouts). It is shaped to take the core
+         * {@code RetryBackoff} (ADR-0034 section 9) as {@code policy::delaySeconds}; this module does not reference
+         * that class, so it takes the plain function and adds no coupling to a core version. Overrides the
          * {@code retryBackoff*} scalar knobs; an explicit {@link #failureDelaySeconds} still wins over both.
          */
         public Builder retryBackoff(IntToDoubleFunction delayForAttempt) {
@@ -637,10 +667,10 @@ public final class RedisConsumer {
         }
 
         /**
-         * A9 {@code retry_backoff}: the base delay in seconds; zset layout only. Unset (or {@code 0}) the
-         * scalar backoff is off and a failing message keeps its reservation until {@code retry_after};
-         * a positive base turns the backoff on (use {@link #failureDelaySeconds} {@code (0)} to release
-         * immediately).
+         * A9 {@code retry_backoff}: the base delay in seconds (both layouts). Unset (or {@code 0}) the
+         * scalar backoff is off and a failing message waits {@code retry_after};
+         * a positive base turns the backoff on (zset layout: use {@link #failureDelaySeconds} {@code (0)} to release
+         * immediately; legacy layout: a zero step is skipped, see the class documentation).
          */
         public Builder retryBackoff(double seconds) {
             if (!(seconds >= 0) || Double.isInfinite(seconds)) {

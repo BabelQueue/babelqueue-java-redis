@@ -36,6 +36,19 @@ class RedisMaxTriesLiveTest {
     private static RedisCommands<String, String> redis;
     private static String unavailable;
 
+    /**
+     * Makes the retry immediate in the layout's own way. Zset: {@code failureDelaySeconds(0)} releases to {@code :delayed}
+     * at once. Legacy: a zero delay is skipped (it never means "now"), so recovery is disabled instead: with no lease and
+     * no positive delay the attempt is counted and the message is released at once.
+     */
+    private static void retryAtOnce(RedisConsumer.Builder consumer, RedisLayout layout) {
+        if (layout == RedisLayout.ZSET) {
+            consumer.failureDelaySeconds(0);
+        } else {
+            consumer.retryAfterDisabled();
+        }
+    }
+
     @ParameterizedTest
     @EnumSource(RedisLayout.class)
     @Tag("live")
@@ -55,9 +68,7 @@ class RedisMaxTriesLiveTest {
                     seenAttempts.add(env.attempts());
                     throw new IllegalStateException("always failing");
                 });
-            if (layout == RedisLayout.ZSET) {
-                consumer.failureDelaySeconds(0); // release to :delayed with delay 0, so the next poll sees it again
-            }
+            retryAtOnce(consumer, layout); // due at once, so the next poll sees it
             RedisConsumer built = consumer.build();
             RedisPublisher.builder(redis, queue).layout(layout).build().publish(URN, Map.of("order_id", 1));
 
@@ -102,9 +113,7 @@ class RedisMaxTriesLiveTest {
                     deliveries[0]++;
                     throw new IllegalStateException("always failing");
                 });
-            if (layout == RedisLayout.ZSET) {
-                consumer.failureDelaySeconds(0);
-            }
+            retryAtOnce(consumer, layout);
             RedisConsumer built = consumer.build();
             RedisPublisher.builder(redis, queue).layout(layout).build().publish(URN, Map.of("order_id", 1));
 
@@ -126,6 +135,144 @@ class RedisMaxTriesLiveTest {
         }
     }
 
+    /**
+     * Regression: a legacy retry below the cap must wait (the {@code retry_after} lease, or the retry backoff), not be
+     * redelivered at once, so a transient failure cannot burn all {@code maxTries} deliveries in milliseconds.
+     */
+    @ParameterizedTest
+    @EnumSource(RetryDelay.class)
+    @Tag("live")
+    void aLegacyRetryBelowTheCapWaitsForTheLeaseOrTheBackoff(RetryDelay source) {
+        requireRedis();
+        String queue = "orders-maxtries-wait-" + UUID.randomUUID().toString().substring(0, 8);
+        RedisQueueOps ops = new RedisQueueOps(redis, queue, RedisLayout.LEGACY, null, 90L, -1,
+            () -> System.currentTimeMillis() / 1000.0);
+        try {
+            List<Long> deliveredAt = new ArrayList<>();
+            List<Integer> attempts = new ArrayList<>();
+            RedisConsumer.Builder builder = RedisConsumer.builder(redis, queue)
+                .layout(RedisLayout.LEGACY)
+                .blockTimeoutSeconds(1)
+                .handler(URN, (env, raw) -> {
+                    deliveredAt.add(System.nanoTime());
+                    attempts.add(env.attempts());
+                    if (deliveredAt.size() == 1) {
+                        throw new IllegalStateException("transient failure");
+                    }
+                });
+            if (source == RetryDelay.LEASE) {
+                builder.retryAfterSeconds(3); // the lease is the delay when no backoff is configured
+            } else {
+                builder.retryBackoff(3); // the backoff replaces the (default 90 s) lease
+            }
+            RedisConsumer consumer = builder.build();
+            RedisPublisher.builder(redis, queue).layout(RedisLayout.LEGACY).build().publish(URN, Map.of("order_id", 1));
+
+            assertEquals(1, consumer.poll());
+            assertEquals(0, consumer.poll(), "the retry must not be redelivered at once");
+            assertEquals(1, deliveredAt.size());
+            assertEquals(1L, redis.llen(ops.inFlightKey()), "the message waits in :processing for its deadline");
+            for (int i = 0; i < 6 && deliveredAt.size() < 2; i++) {
+                consumer.poll();
+            }
+
+            assertEquals(2, deliveredAt.size(), "the retry must come back after the delay");
+            double waited = (deliveredAt.get(1) - deliveredAt.get(0)) / 1e9;
+            assertTrue(waited >= 1.5 && waited <= 6.0, "redelivered after " + waited + " s, expected about 3 s");
+            assertEquals(List.of(0, 1), attempts, "the retry carries attempts + 1");
+            assertEquals(0L, redis.llen(ops.dlqKey()));
+            assertEquals(0L, redis.llen(ops.inFlightKey()));
+        } finally {
+            cleanup(ops);
+        }
+    }
+
+    enum RetryDelay { LEASE, BACKOFF }
+
+    /**
+     * Regression: on the legacy layout a step that is 0 is skipped, not used. {@code failureDelaySeconds(0)} falls
+     * through to the {@code retry_after} lease (and to the backoff when one is set); a backoff policy returning 0 falls
+     * through to the lease. None of them may retry at once.
+     */
+    @ParameterizedTest
+    @EnumSource(ZeroStep.class)
+    @Tag("live")
+    void aLegacyZeroDelayStepFallsThroughInsteadOfRetryingAtOnce(ZeroStep step) {
+        requireRedis();
+        String queue = "orders-maxtries-zero-" + UUID.randomUUID().toString().substring(0, 8);
+        RedisQueueOps ops = new RedisQueueOps(redis, queue, RedisLayout.LEGACY, null, 90L, -1,
+            () -> System.currentTimeMillis() / 1000.0);
+        try {
+            List<Long> deliveredAt = new ArrayList<>();
+            RedisConsumer.Builder builder = RedisConsumer.builder(redis, queue)
+                .layout(RedisLayout.LEGACY)
+                .blockTimeoutSeconds(1)
+                .retryAfterSeconds(3)
+                .handler(URN, (env, raw) -> {
+                    deliveredAt.add(System.nanoTime());
+                    if (deliveredAt.size() == 1) {
+                        throw new IllegalStateException("transient failure");
+                    }
+                });
+            switch (step) {
+                case ZERO_FAILURE_DELAY -> builder.failureDelaySeconds(0);
+                case ZERO_POLICY -> builder.retryBackoff((int n) -> 0.0);
+            }
+            RedisConsumer consumer = builder.build();
+            RedisPublisher.builder(redis, queue).layout(RedisLayout.LEGACY).build().publish(URN, Map.of("order_id", 1));
+
+            assertEquals(1, consumer.poll());
+            assertEquals(0, consumer.poll(), "a zero delay must not retry at once");
+            assertEquals(1L, redis.llen(ops.inFlightKey()), "the message waits in :processing for the lease");
+            for (int i = 0; i < 6 && deliveredAt.size() < 2; i++) {
+                consumer.poll();
+            }
+
+            assertEquals(2, deliveredAt.size());
+            double waited = (deliveredAt.get(1) - deliveredAt.get(0)) / 1e9;
+            assertTrue(waited >= 1.5 && waited <= 6.0, "redelivered after " + waited + " s, expected about 3 s (the lease)");
+        } finally {
+            cleanup(ops);
+        }
+    }
+
+    enum ZeroStep { ZERO_FAILURE_DELAY, ZERO_POLICY }
+
+    /** With recovery disabled and no delay there is no lease: the attempt is counted and the retry is immediate. */
+    @Test
+    @Tag("live")
+    void aLegacyRetryWithRecoveryDisabledAndNoDelayIsCountedAndReleasedAtOnce() {
+        requireRedis();
+        String queue = "orders-maxtries-nolease-" + UUID.randomUUID().toString().substring(0, 8);
+        RedisQueueOps ops = new RedisQueueOps(redis, queue, RedisLayout.LEGACY, null, 90L, -1,
+            () -> System.currentTimeMillis() / 1000.0);
+        try {
+            List<Integer> attempts = new ArrayList<>();
+            RedisConsumer consumer = RedisConsumer.builder(redis, queue)
+                .layout(RedisLayout.LEGACY)
+                .blockTimeoutSeconds(1)
+                .retryAfterDisabled()
+                .maxTries(3)
+                .handler(URN, (env, raw) -> {
+                    attempts.add(env.attempts());
+                    throw new IllegalStateException("always failing");
+                })
+                .build();
+            RedisPublisher.builder(redis, queue).layout(RedisLayout.LEGACY).build().publish(URN, Map.of("order_id", 1));
+
+            for (int poll = 0; poll < 4; poll++) {
+                consumer.poll();
+            }
+
+            assertEquals(List.of(0, 1, 2), attempts, "counted and redelivered at once, then exhausted at maxTries");
+            assertEquals(1L, redis.llen(ops.dlqKey()));
+            assertEquals(0L, redis.llen(ops.inFlightKey()), "nothing is stranded in :processing");
+            assertEquals(0L, redis.llen(ops.readyKey()));
+        } finally {
+            cleanup(ops);
+        }
+    }
+
     @Test
     @Tag("live")
     void aSucceedingHandlerOnTheSecondDeliveryEndsTheRetryWithoutADeadLetter() {
@@ -138,6 +285,7 @@ class RedisMaxTriesLiveTest {
             RedisConsumer consumer = RedisConsumer.builder(redis, queue)
                 .layout(RedisLayout.LEGACY)
                 .blockTimeoutSeconds(1)
+                .retryAfterDisabled() // legacy: no lease and no delay -> counted and released at once
                 .handler(URN, (env, raw) -> {
                     if (++deliveries[0] == 1) {
                         throw new IllegalStateException("first delivery fails");
