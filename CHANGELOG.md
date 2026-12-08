@@ -11,6 +11,8 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [1.5.0] - 2026-12-05
 
+Requires `babelqueue-core` 1.17.0 (was 1.15.0), so a body with a lone surrogate escape is poison (ADR-0045).
+
 Implements ADR-0044 (ACTION_PLAN X-29, conformance 1.13.0). The envelope stays at `schema_version: 1`; nothing changes
 on the wire. `babelqueue-core` stays at the published 1.15.0 (no new core API is needed).
 
