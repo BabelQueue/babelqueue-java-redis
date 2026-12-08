@@ -17,7 +17,7 @@ pattern.
 <dependency>
   <groupId>com.babelqueue</groupId>
   <artifactId>babelqueue-redis</artifactId>
-  <version>1.3.0</version>
+  <version>1.5.0</version>
 </dependency>
 ```
 
@@ -63,9 +63,29 @@ bindings — there is **no property projection**. The single cross-SDK invariant
 **payload identity**: the stored element is the exact envelope bytes, with no outer
 job-structure and no added fields.
 
-Retry is **at-least-once**: in the default layout a throwing handler leaves the message on the
-`<queue>:processing` list (a recovery sweep can requeue it); a successful handler `LREM`s
-it (the zset layout releases it with a backoff when one is configured, see below). The poll loop never stops on a bad message — observe via `onError` / `onUnknownUrn`.
+Retry is **at-least-once and bounded** (ADR-0044): a successful handler `LREM`s the reservation; a throwing handler
+is retried until the delivery count reaches `maxTries` (default **3**; the count is the stored `attempts` plus one for
+the current delivery). A retry waits: the zset layout releases the message to `:delayed` after the configured delay, and
+the default (legacy) layout re-arms the reservation with `attempts + 1` and a new deadline, so the recovery sweep returns it
+once the first positive of `failureDelaySeconds`, `retryBackoff*` and the `retry_after` lease has passed; see below. At the cap the message is
+**exhausted**: it is dead-lettered to `<queue>.dlq` with `dead_letter.reason = "failed"` and `attempts` set to the
+count. The poll loop never stops on a bad message — observe via `onError` / `onUnknownUrn`.
+
+**DLQ off.** `deadLetterEnabled(false)` (default `true`) switches the consumer's own dead-lettering off. An exhausted
+message and a URN with no handler are then **acked and dropped** — nothing is written to `<queue>.dlq` — and each drop
+writes exactly one `WARNING` through `System.Logger` (logger `com.babelqueue.redis.RedisConsumer`):
+`Terminal drop: reason=<reason> meta_id=<id> trace_id=<id> queue=<queue> attempts=<n>`, with `reason` `exhausted`
+(a failing handler at the cap) or `dead_letter_disabled` (an unmapped URN: this consumer's fixed strategy is
+`dead_letter`, which never writes while the DLQ is off). A **poison** body is still dead-lettered in every
+configuration, and an `onUnknownUrn` hook acks without a warning (you chose to handle the URN).
+
+```java
+RedisConsumer.builder(redis, "orders")
+    .maxTries(5)                    // default 3
+    .deadLetterEnabled(false)       // exhausted / unmapped URN: ack + one warning, no <queue>.dlq record
+    .handler("urn:babel:orders:created", (envelope, body) -> process(envelope))
+    .build();
+```
 
 A message whose URN has **no handler** is not retried: with no `onUnknownUrn` hook it is reported to `onError`
 and **dead-lettered** to `<queue>.dlq` with `dead_letter.reason = "unknown_urn"` (the reservation is removed
@@ -111,13 +131,14 @@ RedisConsumer consumer = RedisConsumer.builder(redis, "orders")
      `retryBackoff(IntToDoubleFunction)` (overrides the scalar knobs; shaped so the core
      `RetryBackoff::delaySeconds` plugs in once the pinned core carries it);
   3. otherwise nothing is released: the reservation is **left alone** and the message is redelivered
-     once `retry_after` expires (default 90 s), exactly like the legacy layout (ADR-0034 §9; .NET
-     `Leave` parity). A scalar `retryBackoff(0)` base counts as "not set"; use `failureDelaySeconds(0)`
-     to release immediately.
+     once `retry_after` expires (default 90 s), the same wait the legacy layout gives a failed message (ADR-0034 §9; .NET
+     `Leave` parity); the legacy layout also counts the attempt, see below. A scalar `retryBackoff(0)` base counts as "not set"; in the zset layout
+     `failureDelaySeconds(0)` releases immediately.
 
-  This module has no max-attempts / DLQ-after-N, so a message whose handler always fails is
-  redelivered indefinitely: set a backoff (or a delay) and bound the retries on the producer/Laravel
-  side (`--tries`). A delay is capped at `RedisConsumer.MAX_FAILURE_DELAY_SECONDS` (30 days);
+  The retries are bounded by `maxTries` (above), so a message whose handler always fails ends in
+  `<queue>.dlq` (or a logged drop) instead of looping. With the default `retry_after` lease a failing
+  message is redelivered only after the lease; set a backoff (or `failureDelaySeconds`) to retry sooner.
+  A delay is capped at `RedisConsumer.MAX_FAILURE_DELAY_SECONDS` (30 days);
   `failureDelaySeconds` rejects `NaN`/infinite values and a policy returning `+Infinity` is clamped to
   that cap (a negative or `NaN` policy result counts as 0).
 
@@ -129,8 +150,13 @@ RedisConsumer consumer = RedisConsumer.builder(redis, "orders")
       .build();
   ```
 
-  The `LEGACY` layout is unchanged: a throwing handler leaves the reservation to expire and be
-  recovered after `retry_after`; the backoff settings do not apply there.
+  The `LEGACY` layout has no `:delayed` set, so a throwing handler below `maxTries` stays in `:processing`, re-encoded
+  with `attempts + 1`, and the sweep returns it to the ready list when its deadline passes. The wait is the **first step
+  that is greater than zero** of `failureDelaySeconds`, the retry backoff (`retryBackoff*`, by delivery number) and the
+  `retry_after` lease; a zero or unset step is skipped, so `failureDelaySeconds(0)` does **not** retry at once (it falls
+  through to the backoff, then the lease, and a backoff policy that returns 0 falls through to the lease). Only when
+  `retry_after` is disabled (`retryAfterDisabled()`) or 0 and every earlier step is 0 or unset is there nothing to wait
+  for: the attempt is counted and the message goes straight back to the ready list.
 - **Limit (design A3):** the zset layout stores the bare envelope, so it carries **no**
   `__bq_frame` / `traceparent` headers; trace propagation (below) works in the legacy layout only.
   `trace_id` inside the envelope is still preserved (GR-4).

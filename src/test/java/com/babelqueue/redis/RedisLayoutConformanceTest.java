@@ -1,6 +1,7 @@
 package com.babelqueue.redis;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -8,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.fail;
 import static org.junit.jupiter.api.DynamicTest.dynamicTest;
 
 import com.babelqueue.Envelope;
+import com.babelqueue.EnvelopeCodec;
 import io.lettuce.core.RedisClient;
 import io.lettuce.core.ScoredValue;
 import io.lettuce.core.api.StatefulRedisConnection;
@@ -34,7 +36,7 @@ import org.junit.jupiter.api.TestFactory;
 
 /**
  * The Redis transport against the vendored conformance suite's {@code redis_layout} and {@code redis_delay}
- * sections (conformance 1.12.0; ADR-0033; broker-bindings §1.1, §1.6, §1.7).
+ * sections (conformance 1.13.0; ADR-0033, ADR-0044; broker-bindings §1.1, §1.3, §1.6, §1.7).
  *
  * <p>The pure cases (key names, the delayed-score formula) always run. The behavioural blocks need a live
  * Redis ({@code BQ_REDIS_URL}, default {@code redis://localhost:6379}; the CI service container is
@@ -95,7 +97,7 @@ class RedisLayoutConformanceTest {
         "delayed_score", "migrate", "reserve", "pcall_poison", "release",
         "processing_sweep", "processing_token", "late_ack", "identical_copies", "retry_after_null",
         "lrem_count", "malformed_member", "orphan", "legacy_release_gate", "legacy_dlq_gate",
-        "dlq_key", "legacy_dlq_key",
+        "dlq_key", "legacy_dlq_key", "dlq_disabled", "legacy_dlq_disabled",
     };
 
     @TestFactory
@@ -160,6 +162,7 @@ class RedisLayoutConformanceTest {
                     case "release" -> ops.releaseAt(reservation(step, reservations), step.getDouble("delay"), now);
                     case "ack" -> ops.ack(reservation(step, reservations));
                     case "dead_letter" -> deadLetter(ops, step, reservation(step, reservations));
+                    case "terminal" -> terminal(ops, step, reservation(step, reservations), where);
                     default -> fail(where + ": unknown op " + step.getString("op"));
                 }
                 if (step.has("expect")) {
@@ -186,6 +189,46 @@ class RedisLayoutConformanceTest {
             }
             default -> fail("unknown dead_letter reason " + reason);
         }
+    }
+
+    /**
+     * The {@code terminal} op (conformance 1.13.0, ADR-0044): the SDK's real consumer path settles the reservation with
+     * the DLQ OFF. The consumer is built with {@code max_attempts} as {@code maxTries} and
+     * {@code deadLetterEnabled(false)}; a {@code handler_fails} row registers a handler that always throws, an
+     * {@code unknown_urn} row registers none. This consumer has no unknown-URN strategy option: its fixed strategy
+     * is {@code dead_letter}, so the {@code fail} row is reported as a skip (the case is not applicable).
+     * {@code expect.logged} is asserted against the warning records the consumer wrote during the step.
+     */
+    private static void terminal(RedisQueueOps ops, JSONObject step, Reservation reservation, String where) {
+        String trigger = step.getString("trigger");
+        if ("unknown_urn".equals(trigger) && "fail".equals(step.optString("on_unknown_urn", ""))) {
+            Assumptions.abort("ADR-0044: the Java Redis consumer has no unknown-URN strategy option; its fixed "
+                + "strategy is dead_letter, so the on_unknown_urn: fail row does not apply");
+        }
+        assertFalse(step.getBoolean("dead_letter"), where + ": a terminal step is always run with dead-lettering off");
+        Envelope stored = EnvelopeCodec.decode(RedisFrame.unframe(reservation.body()).body(), w -> { });
+        List<String> logged = new ArrayList<>();
+        RedisConsumer.Builder consumer = RedisConsumer.builder(redis, ops.queue())
+            .ops(ops)
+            .maxTries(step.getInt("max_attempts"))
+            .deadLetterEnabled(step.getBoolean("dead_letter"))
+            .warnSink(logged::add);
+        switch (trigger) {
+            case "handler_fails" -> consumer.handler(EnvelopeCodec.urn(stored), (env, raw) -> {
+                throw new IllegalStateException("the conformance handler always fails");
+            });
+            case "unknown_urn" -> { /* no handler registered for the URN */ }
+            default -> fail(where + ": unknown trigger " + trigger);
+        }
+        consumer.build().handle(reservation);
+
+        JSONObject expectLogged = step.getJSONObject("expect").getJSONObject("logged");
+        assertEquals(1, logged.size(), where + ": exactly one warning record, got " + logged);
+        String record = logged.get(0);
+        assertTrue(record.contains("reason=" + expectLogged.getString("reason") + " "), where + ": reason in " + record);
+        assertTrue(record.contains(stored.meta().id()), where + ": meta.id in " + record);
+        assertTrue(record.contains(stored.traceId()), where + ": trace_id in " + record);
+        assertTrue(record.contains("queue=" + ops.queue()), where + ": queue in " + record);
     }
 
     private static Reservation reservation(JSONObject step, Map<String, Reservation> reservations) {

@@ -197,7 +197,7 @@ class RedisConsumerTest {
     }
 
     @Test
-    void throwingHandlerReportsOnErrorAndLeavesTheReservation() {
+    void legacyThrowingHandlerBelowTheCapReportsOnErrorAndReleasesWithAnotherAttempt() {
         Reservation r = legacy(envelope(0));
         when(ops.reserve()).thenReturn(r);
 
@@ -209,8 +209,11 @@ class RedisConsumerTest {
             .poll();
 
         assertInstanceOf(IllegalStateException.class, captured[0]);
+        // A legacy reserve does not bump attempts: the retry re-arms the reservation (attempts + 1) for the retry_after lease.
+        verify(ops).rearm(r, null);
+        verify(ops, never()).release(any(), anyDouble());
         verify(ops, never()).ack(any());
-        verify(ops, never()).release(any(), Mockito.anyDouble());
+        verify(ops, never()).deadLetter(any(), anyString());
     }
 
     @Test
@@ -296,6 +299,7 @@ class RedisConsumerTest {
         List<Integer> seen = new ArrayList<>();
 
         builder()
+            .maxTries(10)
             .retryBackoff((int n) -> {
                 seen.add(n);
                 return 10.0 * n;
@@ -337,6 +341,7 @@ class RedisConsumerTest {
             setUp();
             Reservation r = zsetReservation(stored);
             builder()
+                .maxTries(10)
                 .retryBackoff(2.0)
                 .retryBackoffMultiplier(3.0)
                 .retryBackoffMax(20.0)
@@ -374,14 +379,59 @@ class RedisConsumerTest {
     }
 
     @Test
-    void legacyThrowingHandlerIgnoresRetryBackoffAndLeavesTheReservation() {
-        Reservation r = legacy(envelope(0));
+    void legacyThrowingHandlerRetriesAfterTheRetryBackoffByCountedDeliveryNumber() {
+        // stored attempts 1 -> the second delivery -> n = 2 -> 2 * 10 = 20 s; never the immediate release
+        Reservation r = legacy(envelope(1));
         when(ops.reserve()).thenReturn(r);
+        List<Integer> seen = new ArrayList<>();
 
-        builder().retryBackoff(30.0).handler(URN, boom()).build().poll();
+        builder().retryBackoff((int n) -> { seen.add(n); return 10.0 * n; }).handler(URN, boom()).build().poll();
 
+        assertEquals(List.of(2), seen);
+        verify(ops).rearm(r, 20.0);
         verify(ops, never()).release(any(), anyDouble());
         verify(ops, never()).ack(any());
+    }
+
+    @Test
+    void legacyZeroStepsAreSkippedInFavourOfTheNextPositiveOne() {
+        Reservation r = legacy(envelope(0));
+        // failureDelaySeconds(0) is skipped: the backoff is next
+        when(ops.reserve()).thenReturn(r);
+        builder().failureDelaySeconds(0).retryBackoff(30.0).handler(URN, boom()).build().poll();
+        verify(ops).rearm(r, 30.0);
+
+        // a policy that returns 0 is skipped: the retry_after lease is next (null)
+        Mockito.reset(ops);
+        when(ops.layout()).thenReturn(RedisLayout.LEGACY);
+        when(ops.inFlightKey()).thenReturn("orders:processing");
+        when(ops.reserve()).thenReturn(r);
+        builder().retryBackoff((int n) -> 0.0).handler(URN, boom()).build().poll();
+        verify(ops).rearm(r, null);
+
+        // so are a NaN/negative policy result (counted as 0) and failureDelaySeconds(0) on its own
+        Mockito.reset(ops);
+        when(ops.layout()).thenReturn(RedisLayout.LEGACY);
+        when(ops.inFlightKey()).thenReturn("orders:processing");
+        when(ops.reserve()).thenReturn(r);
+        builder().failureDelaySeconds(0).retryBackoff((int n) -> Double.NaN).handler(URN, boom()).build().poll();
+        verify(ops).rearm(r, null);
+        verify(ops, never()).release(any(), anyDouble());
+    }
+
+    @Test
+    void legacyScalarBackoffAndTheExplicitFailureDelayDelayTheRetry() {
+        Reservation r = legacy(envelope(0));
+        when(ops.reserve()).thenReturn(r);
+        builder().retryBackoff(30.0).handler(URN, boom()).build().poll();
+        verify(ops).rearm(r, 30.0);
+
+        Mockito.reset(ops);
+        when(ops.layout()).thenReturn(RedisLayout.LEGACY);
+        when(ops.inFlightKey()).thenReturn("orders:processing");
+        when(ops.reserve()).thenReturn(r);
+        builder().failureDelaySeconds(5).retryBackoff(99.0).handler(URN, boom()).build().poll();
+        verify(ops).rearm(r, 5.0); // the explicit delay wins over the backoff
     }
 
     @Test
@@ -915,5 +965,234 @@ class RedisConsumerTest {
             assertEquals(1, events.size(), c[0]);
             assertEquals(c[1], events.get(0).queue(), "meta.queue=" + c[0]);
         }
+    }
+
+    // ---- ADR-0044: bounded retry, exhausted -> DLQ, DLQ off -> terminal drop with one warning -------------------------
+
+    private static BabelHandler failing() {
+        return (e, b) -> { throw new IllegalStateException("boom"); };
+    }
+
+    @Test
+    void legacyExhaustedHandlerFailureIsDeadLetteredWithReasonFailedAndTheCountedAttempts() {
+        String frame = RedisFrame.frame(envelope(2), Map.of("traceparent", "00-aa-bb-01"));
+        Reservation r = legacy(frame);
+        when(ops.reserve()).thenReturn(r);
+        List<DeadLetterEvent> events = new ArrayList<>();
+
+        builder().handler(URN, failing()).deadLetterObserver(events::add).build().poll();
+
+        ArgumentCaptor<String> record = ArgumentCaptor.forClass(String.class);
+        verify(ops).deadLetter(eq(r), record.capture());
+        verify(ops, never()).ack(any());
+        verify(ops, never()).release(any(), anyDouble());
+        RedisFrame.Unframed unframed = RedisFrame.unframe(record.getValue());
+        assertEquals("00-aa-bb-01", unframed.headers().get("traceparent"));
+        Envelope dead = EnvelopeCodec.decode(unframed.body());
+        assertEquals("failed", dead.deadLetter().reason());
+        assertEquals(3, dead.deadLetter().attempts()); // stored 2 + this delivery
+        assertEquals(3, dead.attempts());
+        assertEquals("boom", dead.deadLetter().error());
+        assertEquals(IllegalStateException.class.getName(), dead.deadLetter().exception());
+        assertEquals(QUEUE, dead.deadLetter().originalQueue());
+    }
+
+    @Test
+    void zsetExhaustedHandlerFailureIsDeadLetteredBareAndTheObserverSeesFailed() {
+        when(ops.layout()).thenReturn(RedisLayout.ZSET);
+        Reservation r = new Reservation(envelope(2), "reserved-member", false);
+        when(ops.reserve()).thenReturn(r);
+        when(ops.deadLetter(eq(r), anyString())).thenReturn(true);
+        List<DeadLetterEvent> events = new ArrayList<>();
+
+        builder().handler(URN, failing()).deadLetterObserver(events::add).build().poll();
+
+        ArgumentCaptor<String> record = ArgumentCaptor.forClass(String.class);
+        verify(ops).deadLetter(eq(r), record.capture());
+        verify(ops, never()).release(any(), anyDouble());
+        assertFalse(record.getValue().contains("__bq_frame"));
+        Envelope dead = EnvelopeCodec.decode(record.getValue());
+        assertEquals("failed", dead.deadLetter().reason());
+        assertEquals(3, dead.deadLetter().attempts()); // the handler saw stored 2 + 1
+        assertEquals(1, events.size());
+        assertEquals("failed", events.get(0).reason());
+    }
+
+    @Test
+    void maxTriesIsTheCapAndOneMeansNoRetry() {
+        Reservation r = legacy(envelope(0));
+        when(ops.reserve()).thenReturn(r);
+        builder().maxTries(1).handler(URN, failing()).build().poll();
+        verify(ops).deadLetter(eq(r), anyString());
+        verify(ops, never()).release(any(), anyDouble());
+
+        Mockito.reset(ops);
+        when(ops.layout()).thenReturn(RedisLayout.LEGACY);
+        when(ops.inFlightKey()).thenReturn("orders:processing");
+        Reservation below = legacy(envelope(4));
+        when(ops.reserve()).thenReturn(below);
+        builder().maxTries(6).handler(URN, failing()).build().poll();
+        verify(ops).rearm(below, null); // counted 5 < 6
+        verify(ops, never()).deadLetter(any(), anyString());
+    }
+
+    @Test
+    void maxTriesAndTheDeadLetterSwitchHaveSafeDefaultsAndValidation() {
+        assertEquals(3, RedisConsumer.DEFAULT_MAX_TRIES);
+        assertThrows(IllegalArgumentException.class, () -> RedisConsumer.builder(mockRedis(), QUEUE).maxTries(0));
+        assertThrows(IllegalArgumentException.class, () -> RedisConsumer.builder(mockRedis(), QUEUE).maxTries(-3));
+    }
+
+    @Test
+    void exhaustedWithTheDlqOffIsAckedAndLoggedOnce() {
+        for (RedisLayout layout : RedisLayout.values()) {
+            Mockito.reset(ops);
+            when(ops.layout()).thenReturn(layout);
+            when(ops.inFlightKey()).thenReturn("orders:processing");
+            String body = envelope(2);
+            Reservation r = layout == RedisLayout.ZSET ? new Reservation(body, "m", false) : legacy(body);
+            when(ops.reserve()).thenReturn(r);
+            when(ops.ack(r)).thenReturn(true);
+            List<String> logs = new ArrayList<>();
+
+            builder().deadLetterEnabled(false).warnSink(logs::add).handler(URN, failing()).build().poll();
+
+            verify(ops).ack(r);
+            verify(ops, never()).deadLetter(any(), anyString());
+            verify(ops, never()).release(any(), anyDouble());
+            assertEquals(1, logs.size(), layout.toString());
+            Envelope stored = EnvelopeCodec.decode(body);
+            String log = logs.get(0);
+            assertTrue(log.startsWith("Terminal drop: reason=exhausted "), log);
+            assertTrue(log.contains("meta_id=" + stored.meta().id() + " "), log);
+            assertTrue(log.contains("trace_id=" + stored.traceId() + " "), log);
+            assertTrue(log.contains("queue=" + QUEUE + " "), log);
+            assertTrue(log.endsWith("attempts=3"), log);
+        }
+    }
+
+    @Test
+    void belowTheCapWithTheDlqOffStillRetriesAndLogsNothing() {
+        Reservation r = legacy(envelope(0));
+        when(ops.reserve()).thenReturn(r);
+        List<String> logs = new ArrayList<>();
+
+        builder().deadLetterEnabled(false).warnSink(logs::add).handler(URN, failing()).build().poll();
+
+        verify(ops).rearm(r, null);
+        verify(ops, never()).ack(any());
+        assertTrue(logs.isEmpty());
+    }
+
+    @Test
+    void unknownUrnWithTheDlqOffIsAckedAndLoggedAsDeadLetterDisabled() {
+        Reservation r = legacy(envelope(0));
+        when(ops.reserve()).thenReturn(r);
+        when(ops.ack(r)).thenReturn(true);
+        List<String> logs = new ArrayList<>();
+        Throwable[] reported = {null};
+
+        builder().deadLetterEnabled(false).warnSink(logs::add).onError((err, env, body) -> reported[0] = err)
+            .build().poll();
+
+        assertInstanceOf(UnknownUrnException.class, reported[0]);
+        verify(ops).ack(r);
+        verify(ops, never()).deadLetter(any(), anyString());
+        assertEquals(1, logs.size());
+        assertTrue(logs.get(0).startsWith("Terminal drop: reason=dead_letter_disabled "), logs.get(0));
+        assertTrue(logs.get(0).endsWith("attempts=1"), logs.get(0)); // stored 0 + this delivery
+    }
+
+    @Test
+    void anUnknownUrnHookAcksWithoutAWarningEvenWithTheDlqOff() {
+        Reservation r = legacy(envelope(0));
+        when(ops.reserve()).thenReturn(r);
+        when(ops.ack(r)).thenReturn(true);
+        List<String> logs = new ArrayList<>();
+
+        builder().deadLetterEnabled(false).warnSink(logs::add).onUnknownUrn((env, raw) -> { }).build().poll();
+
+        verify(ops).ack(r);
+        assertTrue(logs.isEmpty());
+    }
+
+    @Test
+    void poisonIsDeadLetteredEvenWithTheDlqOffAndNothingIsLogged() {
+        Reservation r = legacy("{\"not\":\"an envelope\"}");
+        when(ops.reserve()).thenReturn(r);
+        List<String> logs = new ArrayList<>();
+
+        builder().deadLetterEnabled(false).warnSink(logs::add).build().poll();
+
+        verify(ops).deadLetter(eq(r), anyString());
+        verify(ops, never()).ack(any());
+        assertTrue(logs.isEmpty());
+    }
+
+    @Test
+    void aReservationThatWasAlreadySweptIsNotLoggedAsDropped() {
+        Reservation r = legacy(envelope(2));
+        when(ops.reserve()).thenReturn(r);
+        when(ops.ack(r)).thenReturn(false); // the gated ack touched nothing
+        List<String> logs = new ArrayList<>();
+
+        builder().deadLetterEnabled(false).warnSink(logs::add).handler(URN, failing()).build().poll();
+
+        verify(ops).ack(r);
+        assertTrue(logs.isEmpty());
+    }
+
+    @Test
+    void aFailingWarningSinkNeverReachesTheSettlePath() {
+        Reservation r = legacy(envelope(2));
+        when(ops.reserve()).thenReturn(r);
+        when(ops.ack(r)).thenReturn(true);
+
+        assertEquals(1, builder().deadLetterEnabled(false)
+            .warnSink(m -> { throw new IllegalStateException("sink down"); })
+            .handler(URN, failing()).build().poll());
+
+        verify(ops).ack(r);
+    }
+
+    @Test
+    void theDefaultWarningGoesToSystemLoggerAtWarning() {
+        java.util.logging.Logger jul = java.util.logging.Logger.getLogger(RedisConsumer.class.getName());
+        List<java.util.logging.LogRecord> records = new ArrayList<>();
+        java.util.logging.Handler handler = new java.util.logging.Handler() {
+            @Override public void publish(java.util.logging.LogRecord record) { records.add(record); }
+            @Override public void flush() { }
+            @Override public void close() { }
+        };
+        jul.addHandler(handler);
+        try {
+            Reservation r = legacy(envelope(2));
+            when(ops.reserve()).thenReturn(r);
+            when(ops.ack(r)).thenReturn(true);
+
+            builder().deadLetterEnabled(false).handler(URN, failing()).build().poll();
+
+            assertEquals(1, records.size());
+            assertEquals(java.util.logging.Level.WARNING, records.get(0).getLevel());
+            assertTrue(records.get(0).getMessage().contains("reason=exhausted"), records.get(0).getMessage());
+        } finally {
+            jul.removeHandler(handler);
+        }
+    }
+
+    @Test
+    void failedRecordFallsBackToTheStoredBodyWhenItCannotBeBuilt() {
+        String stored = envelope(2);
+        Map<String, String> explodingHeaders = new AbstractMap<>() {
+            @Override
+            public Set<Map.Entry<String, String>> entrySet() {
+                throw new IllegalStateException("boom");
+            }
+        };
+
+        String record = builder().build().failedRecord(
+            EnvelopeCodec.decode(stored), explodingHeaders, new IllegalStateException("x"), 3, legacy(stored), false);
+
+        assertEquals(stored, record);
     }
 }

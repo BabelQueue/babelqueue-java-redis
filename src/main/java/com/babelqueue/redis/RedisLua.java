@@ -159,6 +159,23 @@ final class RedisLua {
         return 0
         """;
 
+    /**
+     * Legacy layout re-arm (a failed delivery below {@code maxTries}), same K1 gate as {@link #LEGACY_ACK}: {@code KEYS}
+     * = {@code [processing, deadlines]}, {@code ARGV} = {@code [member, raw, newMember, newRaw, deadline]}. In one step
+     * the reservation keeps its {@code :processing} slot but carries {@code newRaw} (the body re-encoded with
+     * {@code attempts + 1}) under a new deadline member and a new {@code deadline} score, so the ordinary sweep returns
+     * it to the ready list when that deadline passes. Returns 0 (touching nothing) when the member is gone.
+     */
+    static final String LEGACY_REARM = """
+        if redis.call('zrem', KEYS[2], ARGV[1]) == 1 then
+            redis.call('lrem', KEYS[1], 1, ARGV[2])
+            redis.call('rpush', KEYS[1], ARGV[4])
+            redis.call('zadd', KEYS[2], ARGV[5], ARGV[3])
+            return 1
+        end
+        return 0
+        """;
+
     /** The lowercase-hex SHA-1 of {@code script}, the {@code EVALSHA} digest. */
     static String sha1(String script) {
         try {

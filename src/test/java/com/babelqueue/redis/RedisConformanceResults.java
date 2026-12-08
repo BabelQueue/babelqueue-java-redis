@@ -71,7 +71,8 @@ final class RedisConformanceResults {
     /** Records {@code section}/{@code id} as skipped without running anything. */
     static void skip(String section, String id, String reason) {
         install();
-        put(section, id, "skip", "ADR-0033: " + reason);
+        // A reason that already names its authorising ADR (a case that does not apply, ADR-0044) is kept as is.
+        put(section, id, "skip", reason != null && reason.startsWith("ADR-") ? reason : "ADR-0033: " + reason);
     }
 
     private static void put(String section, String id, String status, String reason) {

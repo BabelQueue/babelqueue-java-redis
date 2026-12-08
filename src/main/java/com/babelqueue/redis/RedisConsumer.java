@@ -15,6 +15,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.DoubleSupplier;
 import java.util.function.IntToDoubleFunction;
 import java.util.function.LongConsumer;
@@ -48,19 +49,38 @@ import java.util.function.LongSupplier;
  * {@code onUnknownUrn}) is reported and moved to {@code <queue>.dlq} too, annotated
  * {@code dead_letter.reason = "unknown_urn"}, by the same atomic gated script (no ack).
  *
- * <p>A throwing handler is reported, then:
+ * <p>A throwing handler is reported, then the delivery is <em>counted</em> (ADR-0036 decision 8: the stored
+ * {@code attempts} plus one for this delivery, which is the {@code attempts} a zset handler sees). While the count
+ * is below {@link Builder#maxTries(int) maxTries} (default 3):
  * <ul>
  *   <li><b>zset layout</b> &mdash; the message is released to {@code :delayed} with {@code attempts + 1}
  *       (A2) once a delay source is configured. The delay is, in order of precedence: the explicit {@code failureDelaySeconds} (a constant);
  *       else the retry backoff {@code d(n) = min(max, base * multiplier^(n-1))} with {@code n} the 1-based
  *       delivery number the handler saw (ADR-0034 section 9, see {@code retryBackoff*}). When neither is
  *       configured the reservation is left alone and the message is redelivered once {@code retry_after}
- *       expires, exactly as in the legacy layout (ADR-0034 section 9; .NET {@code Leave} parity) &mdash;
- *       this module has no max-attempts, so there is no hot redelivery loop by default. A resulting delay
- *       is capped at {@link #MAX_FAILURE_DELAY_SECONDS}.</li>
- *   <li><b>legacy layout</b> &mdash; the reservation is left to expire and be recovered after
- *       {@code retry_after} (at-least-once); no backoff or failure delay applies.</li>
+ *       expires (the reserve script has already incremented {@code attempts}, so the count still grows). A
+ *       resulting delay is capped at {@link #MAX_FAILURE_DELAY_SECONDS}.</li>
+ *   <li><b>legacy layout</b> &mdash; there is no {@code :delayed} set, so the reservation is <em>re-armed</em> in place:
+ *       the stored body is re-encoded with {@code attempts + 1} (a legacy reserve does not increment it) under a new
+ *       deadline, and the ordinary sweep returns it to the ready list when that deadline passes. The wait is the first
+ *       step that is <em>greater than zero</em> of: the explicit {@code failureDelaySeconds}, the retry backoff for the
+ *       delivery number, and the {@code retry_after} lease (default 90 s, the wait a failed legacy message had before
+ *       {@code maxTries} existed); a zero or unset step is skipped, so {@code failureDelaySeconds(0)} does not release at
+ *       once. A transient failure therefore cannot burn all {@code maxTries} deliveries in milliseconds. Only when
+ *       {@code retry_after} is disabled ({@link Builder#retryAfterDisabled()}) or 0 and every earlier step is 0 or unset
+ *       is there nothing to wait for: the attempt is counted and the message is released to the ready list at once.</li>
  * </ul>
+ * When the count reaches {@code maxTries} the message is <em>exhausted</em> (ADR-0044): with the DLQ on it is moved
+ * to {@code <queue>.dlq} annotated {@code dead_letter.reason = "failed"}; with the DLQ off
+ * ({@link Builder#deadLetterEnabled(boolean) deadLetterEnabled(false)}) it is acked and dropped, with exactly one
+ * warning log (see below). The retry is therefore bounded; it never loops without end.
+ *
+ * <p><b>Terminal drop log (ADR-0044).</b> With the DLQ off, an exhausted message ({@code reason=exhausted}) and an
+ * unmapped URN ({@code reason=dead_letter_disabled}; this consumer's fixed strategy is {@code dead_letter}) are acked
+ * and written to no queue, so each one is logged once at {@code WARNING} through {@link System.Logger} (logger name
+ * {@code com.babelqueue.redis.RedisConsumer}): {@code Terminal drop: reason=<reason> meta_id=<meta.id>
+ * trace_id=<trace_id> queue=<queue> attempts=<counted>}. A poison body is never dropped: it is dead-lettered in every
+ * configuration (ADR-0037 decision 5).
  *
  * <p>A legacy reserved value carrying out-of-band headers (e.g. a W3C {@code traceparent}, ADR-0028) is
  * wrapped in a transport-owned {@link RedisFrame}; the consumer unframes it transparently and surfaces
@@ -76,7 +96,10 @@ public final class RedisConsumer {
         void onError(Throwable error, Envelope envelope, String body);
     }
 
-    /** Called instead of dead-lettering when a URN has no handler; the message is then acked (no DLQ record). */
+    /**
+     * Called instead of dead-lettering when a URN has no handler; the message is then acked (no DLQ record, and no
+     * terminal-drop warning: the caller chose to handle the URN, ADR-0044 decision 5).
+     */
     @FunctionalInterface
     public interface UnknownUrnHandler {
         void onUnknownUrn(Envelope envelope, String body);
@@ -109,10 +132,15 @@ public final class RedisConsumer {
     }
 
     /**
-     * Upper bound on a zset failure delay, in seconds (30 days). A larger or infinite delay (a "park it"
+     * Upper bound on a failure delay, in seconds (30 days). A larger or infinite delay (a "park it"
      * policy) is clamped here so the {@code :delayed} score can never overflow into an instant redelivery.
      */
     public static final double MAX_FAILURE_DELAY_SECONDS = 30d * 24 * 3600;
+
+    /** Default for {@link Builder#maxTries(int)}: the ADR-0036 default of three deliveries. */
+    public static final int DEFAULT_MAX_TRIES = 3;
+
+    private static final System.Logger LOG = System.getLogger(RedisConsumer.class.getName());
 
     private static final long BACKOFF_START_MS = 100;
     private static final long BACKOFF_CAP_MS = 1000;
@@ -126,6 +154,9 @@ public final class RedisConsumer {
     private final ErrorHandler onError;
     private final UnknownUrnHandler onUnknownUrn;
     private final DeadLetterObserver deadLetterObserver;
+    private final int maxTries;
+    private final boolean deadLetterEnabled;
+    private final Consumer<String> warnSink;
     private final LongSupplier nanoClock;
     private final LongConsumer sleeper;
     private long backoffMs = BACKOFF_START_MS;
@@ -149,6 +180,9 @@ public final class RedisConsumer {
         this.onError = builder.onError;
         this.onUnknownUrn = builder.onUnknownUrn;
         this.deadLetterObserver = builder.deadLetterObserver;
+        this.maxTries = builder.maxTries;
+        this.deadLetterEnabled = builder.deadLetterEnabled;
+        this.warnSink = builder.warnSink != null ? builder.warnSink : message -> LOG.log(System.Logger.Level.WARNING, message);
         this.nanoClock = builder.nanoClock;
         this.sleeper = builder.sleeper;
     }
@@ -211,7 +245,8 @@ public final class RedisConsumer {
         }
     }
 
-    private void handle(Reservation reservation) {
+    /** Settles one reserved message (package-private: the conformance runner drives a given reservation). */
+    void handle(Reservation reservation) {
         boolean zset = ops.layout() == RedisLayout.ZSET;
         // Legacy: the stored value may be a transport-owned header frame (ADR-0028) or a bare envelope.
         // Zset: Laravel's layout has no frame (A3) - the value is the job as stored.
@@ -252,11 +287,17 @@ public final class RedisConsumer {
                 ops.ack(reservation);
             } else {
                 // error-handling.md section 6 / ADR-0009: an unroutable message is dead-lettered (reason
-                // unknown_urn), not left to lapse and be redelivered forever.
+                // unknown_urn), not left to lapse and be redelivered forever. With the DLQ off (ADR-0044) it is
+                // acked and dropped with a warning: the fixed strategy is dead_letter, so the reason is
+                // dead_letter_disabled.
                 UnknownUrnException error = new UnknownUrnException(urn);
                 report(error, envelope, body);
-                deadLetter(reservation, unknownUrnRecord(envelope, headers, error, reservation, zset), "unknown_urn",
-                    sourceQueue(envelope));
+                if (deadLetterEnabled) {
+                    deadLetter(reservation, unknownUrnRecord(envelope, headers, error, reservation, zset), "unknown_urn",
+                        sourceQueue(envelope));
+                } else {
+                    terminalDrop(reservation, "dead_letter_disabled", envelope, countedAttempts(envelope, zset));
+                }
             }
             return;
         }
@@ -265,17 +306,71 @@ public final class RedisConsumer {
             handler.handle(envelope, body, headers);
         } catch (Exception error) {
             report(error, envelope, body);
-            if (zset) {
-                Double delay = failureDelay(envelope);
-                if (delay != null) {
-                    ops.release(reservation, delay);
-                }
-                // else: no failureDelaySeconds / backoff configured -> leave the reservation, recovered after retry_after.
-            }
-            // Legacy: leave the reservation, at-least-once, recovered after retry_after.
+            failed(reservation, envelope, headers, error, zset);
             return;
         }
         ops.ack(reservation);
+    }
+
+    /**
+     * A handler threw. Below {@code maxTries} the message is retried after the configured delay (zset: released to
+     * {@code :delayed}, or left to the {@code retry_after} recovery; legacy: re-armed in place with {@code attempts + 1}
+     * for that delay, else the {@code retry_after} lease, else released at once when recovery is disabled); at the cap it is
+     * exhausted: dead-lettered, or acked and dropped with a warning when the DLQ is off (ADR-0044 decision 3).
+     */
+    private void failed(Reservation reservation, Envelope envelope, Map<String, String> headers, Exception error, boolean zset) {
+        int counted = countedAttempts(envelope, zset);
+        if (counted >= maxTries) {
+            if (deadLetterEnabled) {
+                deadLetter(reservation, failedRecord(envelope, headers, error, counted, reservation, zset), "failed",
+                    sourceQueue(envelope));
+            } else {
+                terminalDrop(reservation, "exhausted", envelope, counted);
+            }
+            return;
+        }
+        if (zset) {
+            // The delay: the explicit failureDelaySeconds (0 releases at once), else the retry backoff for this
+            // delivery number, else none.
+            Double delay = failureDelay(counted);
+            if (delay != null) {
+                ops.release(reservation, delay);
+            }
+            // else: no failureDelaySeconds / backoff configured -> leave the reservation, recovered after retry_after.
+            return;
+        }
+        // Legacy: a reserve does not bump attempts and there is no :delayed set, so the reservation is re-armed in
+        // place with attempts + 1 and a new deadline; the sweep returns it. The wait is the first step that is > 0 of
+        // failureDelaySeconds, the retry backoff and the retry_after lease; null here means "the lease".
+        ops.rearm(reservation, positiveFailureDelay(counted));
+    }
+
+    /**
+     * The attempts counted for this delivery (ADR-0036 decision 8): the stored {@code attempts} plus one. The zset
+     * envelope already carries stored + 1 (the {@code handle} adjustment), the legacy one carries the stored value.
+     */
+    private static int countedAttempts(Envelope envelope, boolean zset) {
+        int attempts = Math.max(envelope.attempts(), 0);
+        return zset ? attempts : attempts + 1;
+    }
+
+    /**
+     * The terminal drop of ADR-0044: ack the reservation (nothing is written to any queue) and, only when the ack
+     * removed it, write the one warning. A reservation that was already swept or settled was not dropped by this
+     * consumer, so it logs nothing.
+     */
+    private void terminalDrop(Reservation reservation, String reason, Envelope envelope, int counted) {
+        if (!ops.ack(reservation)) {
+            return;
+        }
+        String metaId = envelope.meta() != null && envelope.meta().id() != null ? envelope.meta().id() : "";
+        String traceId = envelope.traceId() != null ? envelope.traceId() : "";
+        try {
+            warnSink.accept("Terminal drop: reason=" + reason + " meta_id=" + metaId + " trace_id=" + traceId
+                + " queue=" + queue + " attempts=" + counted);
+        } catch (RuntimeException ignored) { // NOPMD - a failing log sink must never reach the settle path
+            // the message is already acked; nothing to undo
+        }
     }
 
     /**
@@ -329,6 +424,30 @@ public final class RedisConsumer {
     }
 
     /**
+     * The DLQ record of an exhausted handler failure: the envelope with {@code attempts} raised to the counted value
+     * and the additive {@code dead_letter} block ({@code reason: failed}, {@code error}, {@code exception},
+     * {@code original_queue}, {@code attempts}, {@code lang}). The legacy layout keeps the header frame (so a
+     * {@code traceparent} survives), the zset layout stays bare (no frames, A3). If the record cannot be built the
+     * stored value is dead-lettered unchanged, so the message is never lost.
+     */
+    String failedRecord(
+        Envelope envelope, Map<String, String> headers, Exception error, int counted, Reservation reservation, boolean zset) {
+        try {
+            Envelope dead = DeadLetters.annotate(
+                envelope.withAttempts(counted),
+                "failed",
+                queue,
+                counted,
+                error.getMessage(),
+                error.getClass().getName());
+            String encoded = EnvelopeCodec.encode(dead);
+            return zset ? encoded : RedisFrame.frame(encoded, headers);
+        } catch (RuntimeException e) {
+            return reservation.body();
+        }
+    }
+
+    /**
      * The DLQ record of a poison value (ADR-0035): the original bytes with the additive {@code dead_letter} block
      * ({@code reason: poison}, {@code original_queue}, {@code attempts}, {@code lang}) spliced in when the value is
      * a strict JSON object, else a {@code {"raw":...,"dead_letter":...}} wrapper (base64 + {@code raw_encoding}
@@ -351,20 +470,38 @@ public final class RedisConsumer {
     }
 
     /**
-     * Zset failure delay in seconds: the explicit {@code failureDelaySeconds} wins; else the backoff for
-     * {@code n} = the delivery number the handler saw ({@code envelope.attempts()} is already stored + 1);
-     * else {@code null} (nothing configured: the caller leaves the reservation to expire). A {@code NaN} or
-     * negative policy result counts as 0; {@code +Infinity} or anything above
-     * {@link #MAX_FAILURE_DELAY_SECONDS} is clamped to it.
+     * Zset failure delay in seconds: the explicit {@code failureDelaySeconds} wins (0 releases at once); else the
+     * backoff for {@code n} = the counted delivery number; else {@code null} (nothing configured: the caller leaves the
+     * reservation to the {@code retry_after} recovery). A {@code NaN} or negative policy result counts as 0; {@code +Infinity} or
+     * anything above {@link #MAX_FAILURE_DELAY_SECONDS} is clamped to it.
      */
-    private Double failureDelay(Envelope envelope) {
+    private Double failureDelay(int counted) {
         if (failureDelaySeconds != null) {
             return clampDelay(failureDelaySeconds);
         }
         if (retryDelay == null) {
             return null;
         }
-        return clampDelay(retryDelay.applyAsDouble(Math.max(envelope.attempts(), 1)));
+        return clampDelay(retryDelay.applyAsDouble(Math.max(counted, 1)));
+    }
+
+    /**
+     * Legacy failure delay: the first of the explicit {@code failureDelaySeconds} and the backoff for {@code counted}
+     * that is greater than zero. A zero (or unset) step is skipped, so {@code failureDelaySeconds(0)} falls through to
+     * the backoff and a policy that returns 0 falls through to the {@code retry_after} lease; {@code null} when no
+     * step is positive (the caller then uses the lease, or releases at once when recovery is disabled).
+     */
+    private Double positiveFailureDelay(int counted) {
+        if (failureDelaySeconds != null && clampDelay(failureDelaySeconds) > 0) {
+            return clampDelay(failureDelaySeconds);
+        }
+        if (retryDelay != null) {
+            double backoff = clampDelay(retryDelay.applyAsDouble(Math.max(counted, 1)));
+            if (backoff > 0) {
+                return backoff;
+            }
+        }
+        return null;
     }
 
     private static double clampDelay(double delay) {
@@ -413,6 +550,9 @@ public final class RedisConsumer {
         private ErrorHandler onError;
         private UnknownUrnHandler onUnknownUrn;
         private DeadLetterObserver deadLetterObserver;
+        private int maxTries = DEFAULT_MAX_TRIES;
+        private boolean deadLetterEnabled = true;
+        private Consumer<String> warnSink;
         private RedisQueueOps ops;
         private DoubleSupplier clock = () -> System.currentTimeMillis() / 1000.0;
         private LongSupplier nanoClock = System::nanoTime;
@@ -499,10 +639,11 @@ public final class RedisConsumer {
         }
 
         /**
-         * Zset layout: when a handler throws, release the message to {@code :delayed} after a constant
-         * {@code seconds} (with {@code attempts + 1}). Unset by default; when set it takes precedence over
-         * every {@code retryBackoff*} setting. When neither is set the reservation is left to expire and the
-         * message is redelivered after {@code retry_after}. Must be finite and {@code >= 0}; values above
+         * When a handler throws, retry the message after a constant {@code seconds} with {@code attempts + 1} (zset:
+         * released to {@code :delayed}; legacy: the reservation is re-armed with that deadline). Unset by default;
+         * when set it takes precedence over every {@code retryBackoff*} setting. When neither is set the message is
+         * redelivered after {@code retry_after}. {@code 0} releases at once in the zset layout; in the legacy layout a
+         * zero step is skipped (the backoff, then the {@code retry_after} lease, applies instead). Must be finite and {@code >= 0}; values above
          * {@link RedisConsumer#MAX_FAILURE_DELAY_SECONDS} are clamped to it.
          */
         public Builder failureDelaySeconds(double seconds) {
@@ -514,10 +655,10 @@ public final class RedisConsumer {
         }
 
         /**
-         * Zset layout: a custom retry backoff policy, {@code delayForAttempt(n)} = seconds to wait before
-         * redelivery, with {@code n} the 1-based delivery number that just failed. It is shaped to take the
-         * core {@code RetryBackoff} (ADR-0034 section 9) as {@code policy::delaySeconds}; this module's core
-         * pin (1.11.0) predates that class, so the type itself is not referenced here. Overrides the
+         * A custom retry backoff policy, {@code delayForAttempt(n)} = seconds to wait before redelivery, with
+         * {@code n} the 1-based delivery number that just failed (both layouts). It is shaped to take the core
+         * {@code RetryBackoff} (ADR-0034 section 9) as {@code policy::delaySeconds}; this module does not reference
+         * that class, so it takes the plain function and adds no coupling to a core version. Overrides the
          * {@code retryBackoff*} scalar knobs; an explicit {@link #failureDelaySeconds} still wins over both.
          */
         public Builder retryBackoff(IntToDoubleFunction delayForAttempt) {
@@ -526,10 +667,10 @@ public final class RedisConsumer {
         }
 
         /**
-         * A9 {@code retry_backoff}: the base delay in seconds; zset layout only. Unset (or {@code 0}) the
-         * scalar backoff is off and a failing message keeps its reservation until {@code retry_after};
-         * a positive base turns the backoff on (use {@link #failureDelaySeconds} {@code (0)} to release
-         * immediately).
+         * A9 {@code retry_backoff}: the base delay in seconds (both layouts). Unset (or {@code 0}) the
+         * scalar backoff is off and a failing message waits {@code retry_after};
+         * a positive base turns the backoff on (zset layout: use {@link #failureDelaySeconds} {@code (0)} to release
+         * immediately; legacy layout: a zero step is skipped, see the class documentation).
          */
         public Builder retryBackoff(double seconds) {
             if (!(seconds >= 0) || Double.isInfinite(seconds)) {
@@ -612,14 +753,48 @@ public final class RedisConsumer {
         }
 
         /**
+         * The number of deliveries a failing handler gets before the message is exhausted (default
+         * {@value RedisConsumer#DEFAULT_MAX_TRIES}; must be {@code >= 1}). The count is the stored {@code attempts} plus one for the
+         * current delivery (ADR-0036 decision 8): with {@code maxTries(3)} a message stored with {@code attempts = 2}
+         * is exhausted by its next failure. An exhausted message goes to {@code <queue>.dlq} with
+         * {@code dead_letter.reason = "failed"}, or is acked and dropped with a warning when
+         * {@link #deadLetterEnabled(boolean)} is {@code false} (ADR-0044).
+         */
+        public Builder maxTries(int maxTries) {
+            if (maxTries < 1) {
+                throw new IllegalArgumentException("maxTries must be >= 1, got " + maxTries);
+            }
+            this.maxTries = maxTries;
+            return this;
+        }
+
+        /**
+         * The DLQ switch (default {@code true}). With {@code false} this consumer writes nothing to {@code <queue>.dlq}
+         * for an exhausted handler failure or an unmapped URN: it acks the message and writes one terminal-drop warning
+         * ({@code reason=exhausted} / {@code reason=dead_letter_disabled}, ADR-0044). A poison body is still
+         * dead-lettered (ADR-0037 decision 5).
+         */
+        public Builder deadLetterEnabled(boolean enabled) {
+            this.deadLetterEnabled = enabled;
+            return this;
+        }
+
+        /** Test seam: where the terminal-drop warning goes (default {@link System.Logger} at {@code WARNING}). */
+        Builder warnSink(Consumer<String> sink) {
+            this.warnSink = sink;
+            return this;
+        }
+
+        /**
          * Optional observer of the dead-letters this consumer itself writes (ADR-0039 section 5.1): called exactly
-         * once per record moved to {@code <queue>.dlq} (a poison value, an unknown URN), after the atomic move is
-         * confirmed. The event carries the source queue (the envelope's {@code meta.queue}
+         * once per record moved to {@code <queue>.dlq} (a poison value, an unknown URN, an exhausted handler failure,
+         * reason {@code failed}), after the atomic move is confirmed. The event carries the source queue (the envelope's {@code meta.queue}
          * for an unknown URN, else this consumer's queue name; a poison value always reports the consumer's queue),
-         * {@code <queue>.dlq} and the {@code dead_letter.reason} ({@code poison} or {@code unknown_urn}).
+         * {@code <queue>.dlq} and the {@code dead_letter.reason} ({@code poison}, {@code unknown_urn} or
+         * {@code failed}).
          *
          * <p>It is <b>not</b> called when the move did not happen (the reservation was already swept or settled), for
-         * a handler failure (the reservation is released or left to expire, never dead-lettered by this consumer), or
+         * a handler failure that is still being retried, for a terminal drop with the DLQ off (nothing is written), or
          * when an {@link #onUnknownUrn} hook acks the message instead. Anything the observer throws is logged and
          * swallowed; the ack, release and DLQ outcome never change. Unset (the default): behaviour is unchanged.
          * {@code com.babelqueue.otel.Metrics#deadLetterObserver} increments {@code babelqueue.dlq.messages}.
