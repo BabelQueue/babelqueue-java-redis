@@ -9,8 +9,8 @@ results.json
   * does not conform to schema/results.schema.json,
   * reports a conformance_version other than the pinned one, or bindings other than ["redis"],
   * has a `fail` case, or a `skip` other than a case that does not apply to this package: only the
-    `redis_layout` rows whose `terminal` step has `on_unknown_urn: fail` (blocks `dlq_disabled` /
-    `legacy_dlq_disabled`, derived from the manifest) may be skipped, and only with a reason that cites
+    `redis_layout` rows whose `terminal` / `retry` step has `on_unknown_urn: fail` (blocks `dlq_disabled` /
+    `legacy_dlq_disabled` / `legacy_retry_delay`, derived from the manifest) may be skipped, and only with a reason that cites
     ADR-0044 (this consumer has no strategy option). Any other skip fails (CI runs
     against a live Redis with BQ_REQUIRE_REDIS=1, so it would mean the behavioural cases did not run),
   * omits a redis-scope section or a case id that the manifest defines for it, or lists a section
@@ -77,7 +77,7 @@ def main():
             errors.append(f"section {name!r} is not defined by the manifest")
 
     # A skip is allowed only for a case that does not apply here and says so (ADR-0044, conformance 1.13.0): exactly
-    # the redis_layout rows whose `terminal` step uses `on_unknown_urn: fail` (this consumer has no strategy option),
+    # the redis_layout rows whose `terminal` / `retry` step uses `on_unknown_urn: fail` (this consumer has no strategy option),
     # and only with a reason that cites ADR-0044. The set is derived from the manifest, not from the reason text, so
     # any other case (or a `dead_letter` / `handler_fails` row) that turns into a skip still fails the check.
     allowed_skips = {

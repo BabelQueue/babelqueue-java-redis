@@ -36,7 +36,7 @@ import org.junit.jupiter.api.TestFactory;
 
 /**
  * The Redis transport against the vendored conformance suite's {@code redis_layout} and {@code redis_delay}
- * sections (conformance 1.13.0; ADR-0033, ADR-0044; broker-bindings §1.1, §1.3, §1.6, §1.7).
+ * sections (conformance 1.14.0; ADR-0033, ADR-0044; broker-bindings §1.1, §1.3, §1.6, §1.7).
  *
  * <p>The pure cases (key names, the delayed-score formula) always run. The behavioural blocks need a live
  * Redis ({@code BQ_REDIS_URL}, default {@code redis://localhost:6379}; the CI service container is
@@ -97,7 +97,7 @@ class RedisLayoutConformanceTest {
         "delayed_score", "migrate", "reserve", "pcall_poison", "release",
         "processing_sweep", "processing_token", "late_ack", "identical_copies", "retry_after_null",
         "lrem_count", "malformed_member", "orphan", "legacy_release_gate", "legacy_dlq_gate",
-        "dlq_key", "legacy_dlq_key", "dlq_disabled", "legacy_dlq_disabled",
+        "dlq_key", "legacy_dlq_key", "dlq_disabled", "legacy_dlq_disabled", "legacy_retry_delay",
     };
 
     @TestFactory
@@ -163,6 +163,7 @@ class RedisLayoutConformanceTest {
                     case "ack" -> ops.ack(reservation(step, reservations));
                     case "dead_letter" -> deadLetter(ops, step, reservation(step, reservations));
                     case "terminal" -> terminal(ops, step, reservation(step, reservations), where);
+                    case "retry" -> retry(ops, step, reservation(step, reservations), where);
                     default -> fail(where + ": unknown op " + step.getString("op"));
                 }
                 if (step.has("expect")) {
@@ -229,6 +230,41 @@ class RedisLayoutConformanceTest {
         assertTrue(record.contains(stored.meta().id()), where + ": meta.id in " + record);
         assertTrue(record.contains(stored.traceId()), where + ": trace_id in " + record);
         assertTrue(record.contains("queue=" + ops.queue()), where + ": queue in " + record);
+    }
+
+    /**
+     * The {@code retry} op (conformance 1.14.0, ADR-0044 decision 6): the SDK's real consumer path settles the
+     * reservation of a handler failure BELOW the cap, with the clock pinned to the step's {@code now} (the ops clock).
+     * The consumer is built with {@code max_attempts} as {@code maxTries}; {@code release_delay} is
+     * {@code failureDelaySeconds}, {@code backoff} a fixed {@code retryBackoff} base (multiplier 1, no jitter, no cap),
+     * and the case's {@code retry_after} is the ops lease. A {@code handler_fails} row registers a handler that always
+     * throws, an {@code unknown_urn} row registers none. This consumer has no unknown-URN strategy option (its fixed
+     * strategy is {@code dead_letter}), so the {@code on_unknown_urn: fail} row is reported as a skip.
+     */
+    private static void retry(RedisQueueOps ops, JSONObject step, Reservation reservation, String where) {
+        String trigger = step.getString("trigger");
+        if ("unknown_urn".equals(trigger) && "fail".equals(step.optString("on_unknown_urn", ""))) {
+            Assumptions.abort("ADR-0044: the Java Redis consumer has no unknown-URN strategy option; its fixed "
+                + "strategy is dead_letter, so the on_unknown_urn: fail row does not apply");
+        }
+        Envelope stored = EnvelopeCodec.decode(RedisFrame.unframe(reservation.body()).body(), w -> { });
+        RedisConsumer.Builder consumer = RedisConsumer.builder(redis, ops.queue())
+            .ops(ops)
+            .maxTries(step.getInt("max_attempts"));
+        if (step.optDouble("release_delay", 0) > 0) {
+            consumer.failureDelaySeconds(step.getDouble("release_delay"));
+        }
+        if (step.optDouble("backoff", 0) > 0) {
+            consumer.retryBackoff(step.getDouble("backoff")).retryBackoffMultiplier(1).retryJitter("none");
+        }
+        switch (trigger) {
+            case "handler_fails" -> consumer.handler(EnvelopeCodec.urn(stored), (env, raw) -> {
+                throw new IllegalStateException("the conformance handler always fails");
+            });
+            case "unknown_urn" -> { /* no handler registered for the URN */ }
+            default -> fail(where + ": unknown trigger " + trigger);
+        }
+        consumer.build().handle(reservation);
     }
 
     private static Reservation reservation(JSONObject step, Map<String, Reservation> reservations) {
@@ -362,6 +398,13 @@ class RedisLayoutConformanceTest {
                 : RedisQueues.DEFAULT_KEY_PREFIX + RedisQueues.dlq(ops.queue());
             assertEquals(expect.getLong("other_layout_dlq_count"), redis.llen(other), where + ": other_layout_dlq_count");
         }
+        if (expect.has("processing_json")) {
+            assertJsonList(expect.getJSONArray("processing_json"), redis.lrange(ops.inFlightKey(), 0, -1),
+                where + ": processing_json");
+        }
+        if (expect.has("ready_json")) {
+            assertJsonList(expect.getJSONArray("ready_json"), redis.lrange(ops.readyKey(), 0, -1), where + ": ready_json");
+        }
         if (expect.has("processing")) {
             assertEquals(strings(expect.getJSONArray("processing")), redis.lrange(ops.inFlightKey(), 0, -1),
                 where + ": processing");
@@ -377,6 +420,15 @@ class RedisLayoutConformanceTest {
         }
         if (expect.has("deadlines")) {
             deadlines(where + ": deadlines", expect, redis.zrangeWithScores(ops.deadlinesKey(), 0, -1));
+        }
+    }
+
+    /** Ordered comparison of expected JSON bodies with the stored members, as parsed JSON (key order is not pinned). */
+    private static void assertJsonList(JSONArray expected, List<String> actual, String where) {
+        assertEquals(expected.length(), actual.size(), where + ": size, actual=" + actual);
+        for (int i = 0; i < expected.length(); i++) {
+            assertTrue(new JSONObject(expected.get(i).toString()).similar(new JSONObject(actual.get(i))),
+                where + ": item " + i + " expected " + expected.get(i) + " but was " + actual.get(i));
         }
     }
 
@@ -420,7 +472,7 @@ class RedisLayoutConformanceTest {
         }
     }
 
-    /** Deadline entries: {@code {token, raw, score}} (token {@code <any>} = 32 hex) or {@code {member, score}}. */
+    /** Deadline entries: {@code {token, raw|raw_json, score}} (token {@code <any>} = 32 hex) or {@code {member, score}}. */
     private static void deadlines(String where, JSONObject expect, List<ScoredValue<String>> actual) {
         JSONArray expected = expect.getJSONArray("deadlines");
         assertEquals(expected.length(), actual.size(), where + ": size, actual=" + actual);
@@ -459,6 +511,14 @@ class RedisLayoutConformanceTest {
         String raw = member.substring(33);
         String wanted = item.getString("token");
         boolean tokenOk = wanted.equals("<any>") ? HEX32.matcher(token).matches() : wanted.equals(token);
+        if (item.has("raw_json")) {
+            // The SDK-encoded body, compared as parsed JSON (conformance 1.14.0): only `attempts` is expected to change.
+            try {
+                return tokenOk && new JSONObject(item.get("raw_json").toString()).similar(new JSONObject(raw));
+            } catch (RuntimeException notJson) {
+                return false;
+            }
+        }
         return tokenOk && item.getString("raw").equals(raw);
     }
 

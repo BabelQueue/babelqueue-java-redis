@@ -135,6 +135,21 @@ class RedisQueueOpsTest {
             "unexpected script shape: the encode failure must fall through to the raw poison write");
     }
 
+    /**
+     * broker-bindings 1.1 (conformance 1.14.0, {@code pcall_poison}): the popped message consumes its wake-up token
+     * whichever way it went, so the poison branch must {@code LPOP} {@code :notify} too, after the raw write and
+     * before it returns. The behavioural proof is the live {@code pcall_poison} conformance block.
+     */
+    @Test
+    void zsetReservePoisonBranchConsumesTheNotifyToken() {
+        String script = RedisLua.ZSET_RESERVE;
+        int poisonZadd = script.indexOf("redis.call('zadd', KEYS[2], ARGV[1], job)");
+        int poisonLpop = script.indexOf("redis.call('lpop', KEYS[3])", poisonZadd);
+        int poisonReturn = script.indexOf("return {job, job}");
+        assertTrue(poisonZadd >= 0 && poisonZadd < poisonLpop && poisonLpop < poisonReturn,
+            "the poison branch must LPOP :notify after the raw :reserved write and before returning {job, job}");
+    }
+
     @Test
     void zsetReserveMigratesDelayedThenReservedThenPops() {
         RecordingRedis rec = new RecordingRedis()
