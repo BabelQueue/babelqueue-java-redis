@@ -9,6 +9,8 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-09
+
 Conformance suite 1.14.0 (plan `2026-12-09-x29-followup-rust-mq`, phase 08c). The envelope stays at `schema_version: 1`.
 
 ### Fixed
