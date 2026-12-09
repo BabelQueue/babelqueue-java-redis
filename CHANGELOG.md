@@ -9,6 +9,25 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-09
+
+Conformance suite 1.14.0 (plan `2026-12-09-x29-followup-rust-mq`, phase 08c). The envelope stays at `schema_version: 1`.
+
+### Fixed
+
+- Zset layout reserve: a poison head (undecodable body, non-numeric `attempts`, or one lua-cjson cannot re-encode) now
+  consumes its wake-up `:notify` token like a decodable head does (broker-bindings §1.1). It used to leave the token
+  behind, so a worker was woken for a message that was no longer there. Pinned by the 14 `redis_layout.pcall_poison`
+  cases (`expect.notify: 0`) of conformance 1.14.0.
+
+### Changed
+
+- The vendored conformance suite is 1.14.0 and the runner implements the new `retry` op and the `processing_json` /
+  `ready_json` / `raw_json` expectations for `redis_layout.legacy_retry_delay` (12 cases). The consumer already re-armed
+  a legacy handler failure with the first of `failureDelaySeconds`, the retry backoff and `retry_after` that is greater
+  than 0, so no consumer change was needed; the `on_unknown_urn: fail` row is a reported `skip` citing ADR-0044 (this
+  consumer has no unknown-URN strategy option).
+
 ## [1.5.0] - 2026-12-05
 
 Requires `babelqueue-core` 1.17.0 (was 1.15.0), so a body with a lone surrogate escape is poison (ADR-0045).

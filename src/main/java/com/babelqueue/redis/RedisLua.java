@@ -42,8 +42,9 @@ final class RedisLua {
      * {@code [ready, reserved, notify]}, {@code ARGV[1]} = reservation deadline score. Returns
      * {@code {job, reserved}} or nil when the queue is empty. A head that cannot be decoded, or whose
      * {@code attempts} is not a number, is written to {@code :reserved} raw and returned as {@code {job, job}}
-     * (poison) — the script never fails after the {@code LPOP}. The re-encode is {@code pcall}-guarded too:
-     * lua-cjson accepts numbers on decode (e.g. {@code 1e400}, {@code NaN}) that it refuses on encode, and Redis
+     * (poison) — the script never fails after the {@code LPOP}, and a poison head consumes its wake-up
+     * {@code :notify} token exactly as a decodable one does (broker-bindings §1.1, conformance 1.14.0). The re-encode
+     * is {@code pcall}-guarded too: lua-cjson accepts numbers on decode (e.g. {@code 1e400}, {@code NaN}) that it refuses on encode, and Redis
      * Lua has no rollback, so an encode failure falls through to the same poison path.
      */
     static final String ZSET_RESERVE = """
@@ -62,6 +63,7 @@ final class RedisLua {
             end
         end
         redis.call('zadd', KEYS[2], ARGV[1], job)
+        redis.call('lpop', KEYS[3])
         return {job, job}
         """;
 
