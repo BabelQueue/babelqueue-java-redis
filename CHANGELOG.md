@@ -9,6 +9,15 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [1.5.2] - 2026-12-29
+
+PATCH. No source, public API or wire change; the envelope stays at `schema_version: 1`.
+
+### Changed
+
+- Metadata only: the package description and the README introduction use the canonical BabelQueue
+  wording, and the README install snippet points at 1.5.2.
+
 ## [1.5.1] - 2026-12-09
 
 Conformance suite 1.14.0 (plan `2026-12-09-x29-followup-rust-mq`, phase 08c). The envelope stays at `schema_version: 1`.

@@ -6,14 +6,11 @@
 
     <groupId>com.babelqueue</groupId>
     <artifactId>babelqueue-redis</artifactId>
-    <version>1.5.1</version>
+    <version>1.5.2</version>
     <packaging>jar</packaging>
 
     <name>BabelQueue Redis</name>
-    <description>
-        Redis transport for BabelQueue — a canonical-envelope publisher and a
-        URN-routed consumer over the Lettuce client, on the framework-agnostic core.
-    </description>
+    <description>BabelQueue: cross-language queue jobs over one strict, versioned JSON envelope, no PHP serialize() — Redis transport for Java.</description>
     <url>https://babelqueue.com</url>
     <inceptionYear>2026</inceptionYear>
 
