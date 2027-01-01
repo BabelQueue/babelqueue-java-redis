@@ -1,5 +1,7 @@
 # BabelQueue — Redis (Java)
 
+BabelQueue is an open-source, broker-agnostic message standard and SDK family that lets PHP (Laravel, Symfony), Python, Go, Node.js, Java and .NET services, plus Rust in a 0.x preview, exchange queue jobs over one strict, versioned JSON envelope on brokers you already run, such as Redis, RabbitMQ or Kafka, with no PHP `serialize()` on the wire. Documentation: [babelqueue.com](https://babelqueue.com).
+
 `com.babelqueue:babelqueue-redis` — a Redis transport for
 [BabelQueue](https://babelqueue.com), built on the [Lettuce](https://lettuce.io)
 client and the framework-agnostic
@@ -17,7 +19,7 @@ pattern.
 <dependency>
   <groupId>com.babelqueue</groupId>
   <artifactId>babelqueue-redis</artifactId>
-  <version>1.5.0</version>
+  <version>1.5.2</version>
 </dependency>
 ```
 
